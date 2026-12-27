@@ -1,0 +1,40 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        id: lee
+        with:
+          path: ~/.cargo/bin/lee
+          key: lee-2.19.0-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.lee.outputs.cache-hit != 'true'
+        run: cargo install lee --version 2.19.0 --locked
+      - name: Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: web/ is embedded
+        run: sh tools/embed.sh && git diff --exit-code native/web.h
+      - run: lee build
+      - run: lee test
+      - run: lean --version && python3 tests/e2e.py
+      - name: In a browser
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q playwright
+          /tmp/venv/bin/playwright install --with-deps chromium
+          /tmp/venv/bin/python tests/browser.py

@@ -40,7 +40,7 @@ page, since whoever wrote the file could otherwise run programs through it. -/
 def framed (html : String) : String :=
   let doc := "<!DOCTYPE html><meta charset=\"utf-8\"><style>body{margin:0;font:15px system-ui,sans-serif}img,svg{max-width:100%}" ++
     "table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:4px 8px}</style>" ++ html ++
-    "<script>const t=()=>parent.postMessage({leebookHeight:document.documentElement.offsetHeight},'*');t();addEventListener('load',t)</script>"
+    "<script>const t=()=>parent.postMessage({leebookHeight:document.documentElement.offsetHeight},'*');new ResizeObserver(t).observe(document.documentElement);addEventListener('message',t)</script>"
   s!"<iframe class=\"saved\" sandbox=\"allow-scripts\" srcdoc=\"{esc doc}\"></iframe>"
 
 /-- What a cell printed. HTML waits in an attribute until the page's script
@@ -100,12 +100,13 @@ def templates : List (String × String) :=
 
 def title (path : String) : String := if path.isEmpty then "leebook" else Path.fileName path ++ " — leebook"
 
-/-- A notebook's page. `book`: its name in addresses. -/
-def notebook (css js book path : String) (nb : Notebook) : String :=
+/-- A notebook's page. `book`: its name in addresses; `n`: how many messages
+its pages have been sent. -/
+def notebook (css js book : String) (n : Nat) (path : String) (nb : Notebook) : String :=
   let act := fun (cmd label : String) => s!"<button type=\"button\" class=\"ghost\" data-act=\"{cmd}\">{label}</button>\n"
   let link := fun (href label : String) => s!"<a class=\"nb-btn ghost\" href=\"{href}\">{label}</a>\n"
   head (title path) ++ libraries ++ s!"<style>{css}</style></head>\n<body>\n" ++
-  s!"<form id=\"nb-form\" data-book=\"{book}\"><div class=\"nb-layout\"><div class=\"nb-wrap\">\n" ++
+  s!"<form id=\"nb-form\" data-book=\"{book}\" data-n=\"{n}\"><div class=\"nb-layout\"><div class=\"nb-wrap\">\n" ++
   s!"<div class=\"nb-toolbar\"><strong>leebook</strong>\n<a class=\"nb-btn\" href=\"/browse{if path.isEmpty then "" else "?dir=" ++ Url.encode (Path.parent path)}\">目錄</a>\n" ++
   "<button type=\"button\" data-act=\"runall\">▶▶ 全部執行</button>\n" ++ act "stop" "■ 停止" ++
   act "addcode:0" "+ Code" ++ act "addmd:0" "+ Markdown" ++

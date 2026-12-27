@@ -36,7 +36,13 @@ async function act(action, more) {
   const j = await r.json();
   if (action === 'save' && j.ok) $('nb-saved').textContent = '';
   if (j.go) { location.href = j.go; return j; }
-  if (j.main !== undefined) replaceCells(j.main, sent);
+  if (j.main !== undefined) {
+    replaceCells(j.main, sent);
+    // Messages and answers come on different ways: what this answer does not
+    // include yet happens again, and older messages will be passed over.
+    shown = Math.max(shown, j.n);
+    for (const m of recent) if (m.n > j.n) on[m.type](m);
+  }
   if (j.path !== undefined && document.activeElement !== form.elements.path) form.elements.path.value = j.path;
   if (j.title) document.title = j.title;
   if (j.msg !== undefined) say(j.msg, !j.ok);
@@ -74,6 +80,8 @@ function decorate() {
     const id = c.id.slice(5);
     if (store.get('fold' + id) === '1') $('body-' + id).style.display = 'none';
   }
+  // Frames that were ready before this script say again how tall they are.
+  for (const f of main.querySelectorAll('iframe.saved')) f.contentWindow.postMessage('height', '*');
   renderMath(main);
 }
 
@@ -93,6 +101,17 @@ document.addEventListener('click', e => {
 form.addEventListener('submit', e => e.preventDefault());
 
 // ---- running: what the server says meanwhile ----
+
+let shown = Number(form.dataset.n); // the last message that the page includes
+const recent = []; // the latest ones
+function hear(m) {
+  if (!on[m.type]) return;
+  if (m.n > shown || m.type === 'live') on[m.type](m);
+  if (m.type === 'live') return;
+  shown = Math.max(shown, m.n);
+  recent.push(m);
+  if (recent.length > 500) recent.shift();
+}
 
 function status(id, text, busy) {
   const s = $('st-' + id), c = $('cell-' + id);
@@ -146,7 +165,7 @@ function connect() {
     if (wasOpen) act('preview'); // what happened meanwhile
     wasOpen = true;
   };
-  ws.onmessage = e => { const m = JSON.parse(e.data); if (on[m.type]) on[m.type](m); };
+  ws.onmessage = e => hear(JSON.parse(e.data));
   ws.onclose = () => { setTimeout(connect, retry); retry = Math.min(retry * 2, 10000); };
 }
 

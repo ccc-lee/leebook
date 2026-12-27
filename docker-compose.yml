@@ -1,0 +1,12 @@
+services:
+  leebook:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:8766:8766"
+    volumes:
+      - notebooks:/srv/notebooks
+    restart: unless-stopped
+
+volumes:
+  notebooks:

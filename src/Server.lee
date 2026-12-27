@@ -91,8 +91,9 @@ def send (fd : Nat) (r : Response) : IO Unit := do
 def reply (b : Book) (ok : Bool) (msg : String) : IO Response := do
   let nb ← b.shown
   let path ← b.path.get
+  let n ← b.pages.sent.get
   return json (.obj [("ok", .bool ok), ("msg", .str msg), ("path", .str path), ("title", .str (Page.title path)),
-    ("main", .str (Page.cells nb))])
+    ("n", .num (JsonNumber.ofNat n)), ("main", .str (Page.cells nb))])
 
 /-! ### Notebooks -/
 
@@ -252,7 +253,8 @@ def get (cfg : Config) (r : Request) : IO Response := do
       | some b => do
         let nb ← b.shown
         let path ← b.path.get
-        return html (Page.notebook cfg.css cfg.js b.name path nb)
+        let n ← b.pages.sent.get
+        return html (Page.notebook cfg.css cfg.js b.name n path nb)
     | none =>
       if p == "/open" || p.startsWith "/template/" then
         if !(ownPage r) then return plain "403 Forbidden" "這個網址只能從 leebook 自己的頁面開\n"
@@ -355,14 +357,14 @@ def webSocket (cfg : Config) (fd : Nat) (r : Request) : Co Unit := do
       let key := WebSocket.acceptKey (value r.headers "sec-websocket-key")
       let _ ← Sys.write fd ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
         s!"Sec-WebSocket-Accept: {key}\r\n\r\n")
-      b.pages.modify (fun ps => fd :: ps)
+      b.pages.fds.modify (fun ps => fd :: ps)
       match ← b.frame.get with
       | some j =>
         let _ ← C.wsSend (UInt64.ofNat fd) (UInt64.ofNat 1) (Json.compress (Book.event "live" [("data", j)]))
         pure ()
       | none => pure ())
     listen b fd Array.empty
-    Thread.io (b.pages.modify (fun ps => ps.filter (fun p => p != fd)))
+    Thread.io (b.pages.fds.modify (fun ps => ps.filter (fun p => p != fd)))
 
 def connection (cfg : Config) (fd : Nat) : Co Unit := do
   match ← request fd with

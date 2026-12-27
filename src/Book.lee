@@ -8,6 +8,13 @@ import Kernel
 
 open Sys
 
+/-- The pages that show a notebook: their WebSockets, and how many messages
+they have been sent. An answer to a request carries the same count, so that a
+page can tell which messages it includes: the two come on different ways. -/
+structure Pages where
+  fds : IO.Ref (List Nat)
+  sent : IO.Ref Nat
+
 structure Book where
   /-- Its name in addresses; no two servers use the same. -/
   name : String
@@ -17,8 +24,7 @@ structure Book where
   /-- Whether the file as it was has been copied to `.bak`. -/
   backed : IO.Ref Bool
   kernels : Kernel.Kernels
-  /-- The WebSockets of its pages. -/
-  pages : IO.Ref (List Nat)
+  pages : Pages
   lock : Thread.Mutex
   /-- Goes up on a stop: runs that wait since before are dropped. -/
   epoch : IO.Ref Nat
@@ -32,12 +38,14 @@ structure Book where
 namespace Book
 
 /-- Sends a message to every page. -/
-def tell (pages : IO.Ref (List Nat)) (j : Json) : IO Unit := do
-  let ps ← pages.get
+def tell (pages : Pages) (j : Json) : IO Unit := do
+  pages.sent.modify (· + 1)
+  let ps ← pages.fds.get
   if !ps.isEmpty then
-    let text := Json.compress j
+    let n ← pages.sent.get
+    let text := Json.compress (j.setObjVal "n" (.num (JsonNumber.ofNat n)))
     let left ← ps.filterM (fun fd => isOne (C.wsSend (UInt64.ofNat fd) (UInt64.ofNat 1) text))
-    if left.length != ps.length then pages.set left
+    if left.length != ps.length then pages.fds.set left
 
 def event (type : String) (fields : List (String × Json)) : Json := .obj (("type", .str type) :: fields)
 def cellNo (id : Nat) : String × Json := ("cell", .num (JsonNumber.ofNat id))
@@ -50,7 +58,9 @@ def new (name dir path : String) (nb : Notebook) : IO Book := do
   let cwd ← dirOf path
   let path ← IO.mkRef path
   let backed ← IO.mkRef false
-  let pages ← IO.mkRef []
+  let fds ← IO.mkRef []
+  let sent ← IO.mkRef 0
+  let pages : Pages := ⟨fds, sent⟩
   let frame ← IO.mkRef none
   let kernels ← Kernel.Kernels.new (dir ++ "/" ++ name) cwd (fun j => do
     frame.set (some j)
