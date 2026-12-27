@@ -394,7 +394,9 @@ def startRepl (k : Kernels) (lang : String) : IO (Except String Repl) := do
   | .ok _ =>
     let cmd ← IO.getEnv prog
     let env := if lang == "python" then ["MPLBACKEND=Agg", "PYTHONDONTWRITEBYTECODE=1"] else []
-    match ← Sys.spawn [cmd.getD dflt, file] env (← k.cwd.get) true with
+    -- `-u`: Python keeps nothing back, so output shows while the cell runs.
+    let argv := (cmd.getD dflt) :: (if lang == "python" then ["-u", file] else [file])
+    match ← Sys.spawn argv env (← k.cwd.get) true with
     | .error e => return Except.error e
     | .ok p =>
       let i ← p.fd 0

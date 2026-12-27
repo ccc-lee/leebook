@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -218,13 +220,15 @@ u64 lb_port(u64 fd) {
 
 u64 lb_accept(u64 l) {
     struct timeval t = {5, 0};
-    int fd = accept((int)l, NULL, NULL);
+    int fd = accept((int)l, NULL, NULL), one = 1;
     if (fd < 0) return failed(strerror(errno));
     if (fd >= FDS) { close(fd); return failed("too many connections"); }
     on_exec_close(fd);
     /* macOS hands the listener's O_NONBLOCK on; sends must block, but not for ever. */
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+    /* Small frames go out at once instead of waiting for an acknowledgement. */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     g_tail[fd].n = 0;
     return (u64)fd + 1;
 }

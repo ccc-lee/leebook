@@ -10,7 +10,7 @@ out=native/web.h
   list=""
   for f in kernel.js kernel.py leebook.css leebook.js; do
     echo "static const unsigned char web_$i[] = {"
-    od -An -v -tx1 "web/$f" | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'
+    od -An -v -tx1 "web/$f" | sed -e 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g' -e 's/ *$//' -e '/^$/d'
     echo "0};"
     list="$list  {\"$f\", web_$i},
 "

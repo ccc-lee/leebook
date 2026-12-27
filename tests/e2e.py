@@ -4,6 +4,7 @@ the languages it tests; those that are not installed are skipped and named."""
 import base64, http.client, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, unittest
 from urllib.parse import urlencode, quote
 
+os.environ.pop('PYTHONUNBUFFERED', None)  # it would hide output that is held back
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.environ.get('LEEBOOK', os.path.join(ROOT, 'build', 'leebook'))
 
