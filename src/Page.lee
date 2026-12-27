@@ -1,0 +1,180 @@
+/-!
+The HTML of the pages. The script and style sheet come from `web/`.
+-/
+
+import Markdown
+import Std.Url
+
+namespace Page
+
+open Html
+
+def cdn : String := "https://cdn.jsdelivr.net/npm/"
+
+/-- KaTeX and Mermaid, from a CDN; without a network TeX and diagrams stay text. -/
+def libraries : String :=
+  s!"<link rel=\"stylesheet\" href=\"{cdn}katex@0.16.11/dist/katex.min.css\">\n" ++
+  s!"<script defer src=\"{cdn}katex@0.16.11/dist/katex.min.js\"></script>\n" ++
+  s!"<script defer src=\"{cdn}katex@0.16.11/dist/contrib/auto-render.min.js\"></script>\n" ++
+  s!"<script defer src=\"{cdn}mermaid@10.9.3/dist/mermaid.min.js\"></script>\n"
+
+def head (title : String) : String :=
+  "<!DOCTYPE html>\n<html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">\n" ++
+  "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" ++
+  s!"<title>{esc title}</title>\n"
+
+/-! ### Cells -/
+
+/-- `[3] 12ms ✓` -/
+def status (c : Cell) : String :=
+  if c.busy then "[*]" else
+  let n := match c.count with
+    | some n => s!"[{n}]"
+    | none => ""
+  match c.ms with
+  | some ms => s!"{n} {ms}ms {if c.ok then "✓" else "✗"}"
+  | none => n
+
+/-- HTML that a file brought along: shown in a frame that cannot reach the
+page, since whoever wrote the file could otherwise run programs through it. -/
+def framed (html : String) : String :=
+  let doc := "<!DOCTYPE html><meta charset=\"utf-8\"><style>body{margin:0;font:15px system-ui,sans-serif}img,svg{max-width:100%}" ++
+    "table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:4px 8px}</style>" ++ html ++
+    "<script>const t=()=>parent.postMessage({leebookHeight:document.documentElement.offsetHeight},'*');t();addEventListener('load',t)</script>"
+  s!"<iframe class=\"saved\" sandbox=\"allow-scripts\" srcdoc=\"{esc doc}\"></iframe>"
+
+/-- What a cell printed. HTML waits in an attribute until the page's script
+puts it in place (and runs its scripts). -/
+def output (c : Cell) : String :=
+  let shown := (pieces c.out).map (fun p => match p with
+    | .text s => s!"<pre{if c.ok || !c.err.isEmpty then "" else " class=\"bad\""}>{esc s}</pre>"
+    | .html s => if c.saved.isSome then framed s else s!"<div class=\"html\" data-html=\"{esc s}\"></div>")
+  (if shown.isEmpty then "" else s!"<div class=\"out\">{String.join shown}</div>") ++
+    (if c.err.isEmpty then "" else s!"<div class=\"out err\"><pre>{esc c.err}</pre></div>")
+
+/-- The pictures attached to a cell, as addresses that hold them. -/
+def pictures (c : Cell) : Markdown.Pictures := fun name => do
+  let all ← c.extra.lookup "attachments"
+  let one ← all.get? name
+  let (mime, data) ← (← one.getObj?).head?
+  if mime.startsWith "image/" then some s!"data:{mime};base64,{(Json.text (some data)).replace "\n" ""}" else none
+
+def languageMenu (c : Cell) : String :=
+  let all := if c.lang.isOneOf languages then languages else languages ++ [c.lang]
+  let opts := all.map (fun l => s!"<option{if l == c.lang then " selected" else ""}>{esc l}</option>")
+  s!"<select name=\"lang_{c.id}\" title=\"cell 語言（可混合）\">{String.join opts}</select>"
+
+def cell (c : Cell) : String :=
+  let i := c.id
+  let act := fun (cmd label title : String) =>
+    s!"<button type=\"button\" class=\"ghost\" data-act=\"{cmd}:{i}\" title=\"{title}\">{label}</button>"
+  let code := c.isCode
+  let head := s!"<div class=\"cell-head\"><span class=\"kind\"><span id=\"st-{i}\">{if code then status c else ""}</span>" ++
+    (if code then "" else if c.kind == "markdown" then "Markdown" else esc c.kind) ++ "</span>" ++
+    (if code then languageMenu c else "") ++
+    s!"<button type=\"button\" class=\"ghost\" onclick=\"foldCell({i})\" title=\"摺疊\">▾</button>" ++
+    (if code then s!"<button type=\"button\" data-act=\"run:{i}\">▶ 執行</button>" ++
+        s!"<button type=\"button\" class=\"ghost\" onclick=\"toggleExplain({i})\">解說</button>"
+      else s!"<button type=\"button\" class=\"ghost\" onclick=\"toggleEdit({i})\">編輯/預覽</button>") ++
+    act "up" "↑" "上移" ++ act "down" "↓" "下移" ++ act "addcode" "+ Code" "在下面加程式碼" ++
+    act "addmd" "+ Markdown" "在下面加文字" ++ act "del" "✕" "刪除" ++ "</div>"
+  let rows := Nat.max 3 ((c.source.splitOn "\n").length + 1)
+  -- A line break right after <textarea> is not part of its text.
+  let box := fun (attrs : String) =>
+    s!"<textarea id=\"src-{i}\" name=\"src_{i}\" rows=\"{rows}\" spellcheck=\"false\"{attrs}>\n{esc c.source}</textarea>"
+  let body :=
+    if code then
+      box " class=\"code\"" ++ s!"<div class=\"cell-explain\" id=\"explain-{i}\" hidden></div>"
+    else if c.kind == "markdown" then
+      s!"<div class=\"preview\" id=\"pv-{i}\" ondblclick=\"toggleEdit({i})\">{Markdown.render (pictures c) c.source}</div>" ++ box " hidden"
+    else box ""
+  s!"<section class=\"cell{if c.busy then " busy" else ""}\" id=\"cell-{i}\">{head}<div class=\"cell-body\" id=\"body-{i}\">{body}" ++
+    s!"<div id=\"out-{i}\">{if code then output c else ""}</div></div></section>\n"
+
+def cells (nb : Notebook) : String := String.join (nb.cells.map cell)
+
+/-! ### Pages -/
+
+def templates : List (String × String) :=
+  [("python", "Python"), ("javascript", "JavaScript"), ("rust", "Rust"), ("lean", "Lean"), ("lee", "Lee"), ("live", "live canvas")]
+
+def title (path : String) : String := if path.isEmpty then "leebook" else Path.fileName path ++ " — leebook"
+
+/-- A notebook's page. `book`: its name in addresses. -/
+def notebook (css js book path : String) (nb : Notebook) : String :=
+  let act := fun (cmd label : String) => s!"<button type=\"button\" class=\"ghost\" data-act=\"{cmd}\">{label}</button>\n"
+  let link := fun (href label : String) => s!"<a class=\"nb-btn ghost\" href=\"{href}\">{label}</a>\n"
+  head (title path) ++ libraries ++ s!"<style>{css}</style></head>\n<body>\n" ++
+  s!"<form id=\"nb-form\" data-book=\"{book}\"><div class=\"nb-layout\"><div class=\"nb-wrap\">\n" ++
+  s!"<div class=\"nb-toolbar\"><strong>leebook</strong>\n<a class=\"nb-btn\" href=\"/browse{if path.isEmpty then "" else "?dir=" ++ Url.encode (Path.parent path)}\">目錄</a>\n" ++
+  "<button type=\"button\" data-act=\"runall\">▶▶ 全部執行</button>\n" ++ act "stop" "■ 停止" ++
+  act "addcode:0" "+ Code" ++ act "addmd:0" "+ Markdown" ++
+  "<input type=\"search\" id=\"nb-search\" placeholder=\"搜尋 cell…\">\n<span class=\"sp\"></span><span id=\"nb-saved\"></span>\n" ++
+  "<span class=\"menu-wrap\"><button type=\"button\" class=\"ghost\" id=\"menu-btn\">☰ 功能表</button>\n<span class=\"menu-pop\" id=\"menu-pop\" hidden>\n" ++
+  s!"<input type=\"text\" name=\"path\" value=\"{esc path}\" placeholder=\"檔案路徑 .ipynb\">\n" ++
+  act "save" "儲存" ++ act "open" "開啟" ++
+  link s!"/export.ipynb?b={book}" "匯出 .ipynb" ++ link s!"/export.html?b={book}" "匯出 HTML" ++
+  act "clear" "清除輸出" ++ act "restart" "重啟 kernel" ++
+  String.join (templates.map (fun t => link s!"/template/{t.1}" s!"範本 {t.2}")) ++
+  "</span></span></div>\n<div id=\"nb-msg\" hidden></div>\n" ++
+  s!"<div id=\"nb-main\">{cells nb}</div>\n</div></div></form>\n<script>{js}</script>\n</body></html>\n"
+
+/-- A folder's page: its folders and notebooks. -/
+def browse (css dir : String) (dirs files : List String) (msg : String) : String :=
+  let base := if dir == "/" then "" else dir
+  let line := fun (icon href name : String) => s!"<li>{icon} <a href=\"{href}\">{esc name}</a></li>\n"
+  let up := if dir == "/" then "" else line "📁" ("/browse?dir=" ++ Url.encode (Path.parent dir)) "..（上層）"
+  head ("leebook — " ++ dir) ++ s!"<style>{css}</style></head>\n<body><div class=\"nb-layout\"><div class=\"nb-wrap\">\n" ++
+  s!"<div class=\"nb-toolbar\"><strong>leebook</strong><span>{esc dir}</span></div>\n" ++
+  (if msg.isEmpty then "" else s!"<div class=\"msg\">{esc msg}</div>\n") ++ "<ul class=\"browse-list\">\n" ++ up ++
+  String.join (dirs.map (fun d => line "📁" ("/browse?dir=" ++ Url.encode (base ++ "/" ++ d)) (d ++ "/"))) ++
+  String.join (files.map (fun f => line "📓" ("/open?path=" ++ Url.encode (base ++ "/" ++ f)) f)) ++
+  (if dirs.isEmpty && files.isEmpty then "<li>（這個資料夾沒有 .ipynb）</li>\n" else "") ++ "</ul>\n<p>新筆記本：" ++
+  " · ".intercalate (templates.map (fun t => s!"<a href=\"/template/{t.1}\">{t.2}</a>")) ++ "</p>\n</div></div></body></html>\n"
+
+/-! ### The exported page -/
+
+/-- What the author wrote after `--@`, `#@` or `//@`, at the end of a line or
+on the line before. The page's script has the same rule. -/
+def notes (source : String) : List String :=
+  let marks := ["--@", "//@", "#@"]
+  let step := fun (acc : List String) (l : String) =>
+    match (marks.filterMap (fun m => l.cut m)).head? with
+    | some (_, note) =>
+      let n := note.trim
+      if n.isEmpty || acc.head? == some n then acc else n :: acc
+    | none => acc
+  (source.lines.foldl step []).reverse
+
+/-- One file that needs no server: read only, with the outputs. -/
+def exported (css path : String) (nb : Notebook) : String :=
+  let name := if path.isEmpty then "leebook" else (Path.stem path)
+  let marks := (nb.cells.filter (fun c => c.kind == "markdown")).flatMap (fun c => Markdown.headings c.source.lines)
+  let toc := (marks.filter (fun h => h.1 ≤ 2)).map (fun h =>
+    s!"<li class=\"h{h.1}\"><a href=\"#{esc (Markdown.slug h.2)}\">{esc h.2}</a></li>")
+  let piece := fun (p : Piece) => match p with
+    | .text s => s!"<pre>{esc s}</pre>"
+    | .html s => s
+  let one := fun (c : Cell) =>
+    if c.isCode then
+      let ns := (notes c.source).map (fun n => s!"<li>{esc n}</li>")
+      let ps := (pieces c.out).map piece
+      s!"<section class=\"cell\"><div class=\"cell-head\"><span class=\"kind\">{esc c.lang} {status c}</span></div>" ++
+      s!"<div class=\"cell-body\"><pre class=\"code\">{esc c.source}</pre>" ++
+      (if ns.isEmpty then "" else s!"<div class=\"cell-explain\"><h4>整段解說</h4><ul>{String.join ns}</ul></div>") ++
+      (if ps.isEmpty then "" else s!"<div class=\"out\">{String.join ps}</div>") ++
+      (if c.err.isEmpty then "" else s!"<div class=\"out err\"><pre>{esc c.err}</pre></div>") ++ "</div></section>\n"
+    else if c.kind == "markdown" then
+      s!"<section class=\"cell\"><div class=\"cell-body\"><div class=\"preview\">{Markdown.render (pictures c) c.source}</div></div></section>\n"
+    else ""
+  head name ++ libraries ++ s!"<style>{css}</style>\n" ++
+  -- Cells written for a live canvas find nobody to talk to here.
+  "<script>leebookLive=leebookSend=rubookLive=rubookSend=function(){}</script></head>\n" ++
+  "<body class=\"export\"><div class=\"nb-layout\"><div class=\"nb-wrap\">\n" ++
+  (if toc.isEmpty then "" else s!"<nav class=\"toc\"><h4>目錄</h4><ul>{String.join toc}</ul></nav>\n") ++
+  s!"<div id=\"nb-main\">{String.join (nb.cells.map one)}</div>\n<p class=\"by\">由 leebook 匯出</p>\n</div></div>\n" ++
+  "<script>addEventListener('load',function(){if(window.renderMathInElement)renderMathInElement(document.body,{throwOnError:false,delimiters:[" ++
+  "{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false},{left:'\\\\(',right:'\\\\)',display:false},{left:'\\\\[',right:'\\\\]',display:true}]});" ++
+  "if(window.mermaid){mermaid.initialize({startOnLoad:false,securityLevel:'strict'});mermaid.run({querySelector:'.mermaid'})}})</script>\n</body></html>\n"
+
+end Page

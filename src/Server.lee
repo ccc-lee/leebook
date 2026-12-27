@@ -1,0 +1,386 @@
+/-!
+HTTP and WebSocket: reads requests, checks who asks, answers.
+-/
+
+import Book
+import Std.WebSocket
+
+open Sys
+
+namespace Server
+
+structure Config where
+  host : String
+  port : Nat
+  /-- More names this server may be called by (`--allow-host`). -/
+  names : List String
+  /-- For the kernels' programs; removed at the end. -/
+  dir : String
+  /-- Part of every notebook's address, so that a page left open from an
+  earlier server is not taken for a notebook of this one. -/
+  mark : String
+  css : String
+  js : String
+  /-- The folder to start in, or the notebook. -/
+  start : IO.Ref String
+  books : IO.Ref (List Book)
+  made : IO.Ref Nat
+
+structure Request where
+  method : String
+  path : String
+  query : List (String × String)
+  headers : List (String × String)
+  form : List (String × String)
+
+instance : Inhabited Request := ⟨⟨"", "", [], [], []⟩⟩
+
+structure Response where
+  status : String
+  headers : List (String × String)
+  body : String
+
+/-- `a=1&b=2`, decoded. -/
+def pairs (s : String) : List (String × String) :=
+  (s.splitOn "&").filterMap (fun kv =>
+    let (k, v) := Url.splitFirst kv '='
+    match Url.decodeWith true k, Url.decodeWith true (v.getD "") with
+    | some k, some v => some (k, v)
+    | _, _ => none)
+
+def value (ps : List (String × String)) (k : String) : String := (ps.lookup k).getD ""
+
+/-! ### Who may ask
+
+Cells run any program, so a web site must not be able to run one through the
+user's browser. A site can send requests here, but it cannot choose their
+`Origin`; and one that points its own name at 127.0.0.1 shows in `Host`. -/
+
+def hostName (h : String) : String :=
+  if h.startsWith "[" then (((h.cut "]").map (·.1)).getD h) ++ "]" else (h.splitOn ":").getD 0 ""
+
+def isAddress (h : String) : Bool := h.startsWith "[" || (!h.isEmpty && h.all (fun c => c.isDigit || c == '.'))
+
+def knownHost (cfg : Config) (r : Request) : Bool :=
+  let h := (hostName (value r.headers "host")).toLower
+  isAddress h || h == "localhost" || h.endsWith ".localhost" || h == cfg.host.toLower ||
+    cfg.names.any (fun n => n.toLower == h)
+
+/-- Whether the request can come from one of our own pages. -/
+def ownPage (r : Request) : Bool :=
+  match r.headers.lookup "origin" with
+  | some o => o == "http://" ++ value r.headers "host" || o == "https://" ++ value r.headers "host"
+  | none => (value r.headers "sec-fetch-site").isOneOf ["", "none", "same-origin"]
+
+/-! ### Answers -/
+
+def html (body : String) : Response := ⟨"200 OK", [("Content-Type", "text/html; charset=utf-8")], body⟩
+def json (j : Json) : Response := ⟨"200 OK", [("Content-Type", "application/json")], Json.compress j⟩
+def plain (status body : String) : Response := ⟨status, [("Content-Type", "text/plain; charset=utf-8")], body⟩
+def goTo (url : String) : Response := ⟨"303 See Other", [("Location", url)], ""⟩
+
+def send (fd : Nat) (r : Response) : IO Unit := do
+  let n ← C.bytes r.body
+  let hs := r.headers ++ [("Content-Length", toString n.toNat), ("Connection", "close"), ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "no-referrer")]
+  let head := s!"HTTP/1.1 {r.status}\r\n" ++ String.join (hs.map (fun h => s!"{h.1}: {h.2}\r\n")) ++ "\r\n"
+  let _ ← Sys.write fd (head ++ r.body)
+  pure ()
+
+/-- A message to show, and the cells as they are now. -/
+def reply (b : Book) (ok : Bool) (msg : String) : IO Response := do
+  let nb ← b.shown
+  let path ← b.path.get
+  return json (.obj [("ok", .bool ok), ("msg", .str msg), ("path", .str path), ("title", .str (Page.title path)),
+    ("main", .str (Page.cells nb))])
+
+/-! ### Notebooks -/
+
+def addBook (cfg : Config) (path : String) (nb : Notebook) : IO Book := do
+  let n ← cfg.made.modifyGet (fun n => (n + 1, n + 1))
+  let b ← Book.new s!"{cfg.mark}-{n}" cfg.dir path nb
+  cfg.books.modify (fun bs => bs ++ [b])
+  return b
+
+def book? (cfg : Config) (name : String) : IO (Option Book) := do
+  let bs ← cfg.books.get
+  return bs.find? (fun b => b.name == name)
+
+def byPath (cfg : Config) (path : String) : IO (Option Book) := do
+  let bs ← cfg.books.get
+  let hits ← bs.filterM (fun b => do
+    let p ← b.path.get
+    return p == path)
+  return hits.head?
+
+def readNotebook (path : String) : IO (Except String Notebook) := do
+  match ← IO.FS.readFile path with
+  | .error e => return Except.error s!"開啟失敗：{e}"
+  | .ok s => return Notebook.parse s
+
+/-- The notebook of a file, opened if it is not yet. -/
+def openBook (cfg : Config) (path : String) : IO (Except String Book) := do
+  let path ← Book.absolute path
+  match ← byPath cfg path with
+  | some b => return Except.ok b
+  | none => match ← readNotebook path with
+    | .error e => return Except.error e
+    | .ok nb => return Except.ok (← addBook cfg path nb)
+
+def browse (cfg : Config) (dir msg : String) : IO Response := do
+  let dir ← Book.absolute (if dir.isEmpty then "." else dir)
+  match ← IO.FS.readDir dir with
+  | .error e =>
+    let page := Page.browse cfg.css dir [] [] (if msg.isEmpty then toString e else msg)
+    return html page
+  | .ok names =>
+    let names := names.filter (fun n => !(n.startsWith "."))
+    let dirs ← names.filterM (fun n => IO.FS.isDir (dir ++ "/" ++ n))
+    let files := names.filter (fun n => n.endsWith ".ipynb" && !(dirs.contains n))
+    return html (Page.browse cfg.css dir dirs files msg)
+
+/-! ### What the page asks for -/
+
+/-- Takes over the texts and languages that the page has. -/
+def takeEdits (b : Book) (form : List (String × String)) : IO Unit := do
+  for (k, v) in form do
+    match k.after? "src_" with
+    | some i => b.update (i.toNat?.getD 0) (fun c => { c with source := v.replace "\r\n" "\n" })
+    | none => match k.after? "lang_" with
+      | some i => b.update (i.toNat?.getD 0) (fun c => { c with lang := v })
+      | none => pure ()
+
+def openFrom (cfg : Config) (b : Book) (path : String) : IO Response := do
+  let path ← Book.absolute path
+  if (← IO.FS.isDir path) then
+    return json (.obj [("ok", .bool true), ("go", .str ("/browse?dir=" ++ Url.encode path))])
+  if path == (← b.path.get) then
+    match ← readNotebook path with
+    | .error e => reply b false e
+    | .ok nb =>
+      b.reload nb
+      return json (.obj [("ok", .bool true), ("go", .str s!"/b/{b.name}")])
+  else match ← openBook cfg path with
+    | .error e => reply b false e
+    | .ok n => return json (.obj [("ok", .bool true), ("go", .str s!"/b/{n.name}")])
+
+def saveTo (b : Book) (path : String) : IO Response := do
+  if path.trim.isEmpty then reply b false "請先在功能表填檔案路徑"
+  else
+    let path ← Book.absolute path
+    match ← b.save path with
+    | .ok _ => reply b true s!"已儲存 {path}"
+    | .error e => reply b false e
+
+/-- Edits that only touch the notebook. -/
+def edit (b : Book) (cmd : String) (id : Nat) : IO Unit :=
+  match cmd with
+  | "addcode" => b.nb.modify (fun nb => (nb.insertAfter id "code" "").1)
+  | "addmd" => b.nb.modify (fun nb => (nb.insertAfter id "markdown" "## 新章節").1)
+  | "del" => b.nb.modify (fun nb => nb.remove id)
+  | "up" => b.nb.modify (fun nb => nb.move id true)
+  | "down" => b.nb.modify (fun nb => nb.move id false)
+  | "clear" => b.nb.modify (fun nb => { nb with cells := nb.cells.map (fun c =>
+      { c with out := "", err := "", saved := if c.saved.isSome || !c.busy then some [] else none, count := none, ms := none }) })
+  | _ => pure ()
+
+/-- With `wait=1` the answer comes when the cells are done. -/
+def runCells (b : Book) (form : List (String × String)) (ids : List Nat) : Co Response := do
+  if value form "wait" == "1" then
+    b.runAll ids
+    Thread.io (reply b true "")
+  else
+    Thread.spawn (b.runAll ids)
+    return json (.obj [("ok", .bool true)])
+
+def act (cfg : Config) (b : Book) (form : List (String × String)) : Co Response := do
+  let (cmd, arg) := Url.splitFirst (value form "action") ':'
+  let id := ((arg.getD "").toNat?).getD 0
+  Thread.io (takeEdits b form)
+  match cmd with
+  | "run" => runCells b form [id]
+  | "runall" => do
+    let nb ← Thread.io b.nb.get
+    runCells b form ((nb.cells.filter Cell.isCode).map (·.id))
+  | "stop" => do
+    let was ← b.stop
+    Thread.io (reply b true (if was then "已要求停止" else "沒有執行中的 cell"))
+  | "restart" => Thread.io (do
+      b.restart
+      reply b true "kernel 已重啟")
+  | "autosave" => Thread.io (do
+      let path ← b.path.get
+      if path.endsWith ".ipynb" then
+        match ← b.save path with
+        | .ok _ => return json (.obj [("ok", .bool true), ("saved", .bool true)])
+        | .error e => return json (.obj [("ok", .bool false), ("msg", .str e)])
+      else return json (.obj [("ok", .bool true), ("saved", .bool false)]))
+  | "save" => Thread.io (saveTo b (value form "path"))
+  | "open" => Thread.io (openFrom cfg b (value form "path"))
+  | _ => Thread.io (do
+      edit b cmd id
+      reply b true "")
+
+/-! ### Routes -/
+
+def fileNameHeader (path ext : String) : String × String :=
+  let name := (if path.isEmpty then "notebook" else Path.stem path) ++ ext
+  ("Content-Disposition", s!"attachment; filename*=UTF-8''{Url.encode name}")
+
+def withBook (cfg : Config) (name : String) (f : Book → IO Response) : IO Response := do
+  match ← book? cfg name with
+  | some b => f b
+  | none => return plain "404 Not Found" "這份筆記本沒有開著（leebook 重新啟動過？）\n"
+
+def get (cfg : Config) (r : Request) : IO Response := do
+  match r.path with
+  | "/health" => return plain "200 OK" "ok"
+  | "/" => return goTo (← cfg.start.get)
+  | "/browse" => browse cfg (value r.query "dir") ""
+  | "/export.ipynb" => withBook cfg (value r.query "b") (fun b => do
+      let nb ← b.nb.get
+      let path ← b.path.get
+      return ⟨"200 OK", [("Content-Type", "application/x-ipynb+json"), fileNameHeader path ".ipynb"], nb.render⟩)
+  | "/export.html" => withBook cfg (value r.query "b") (fun b => do
+      let nb ← b.nb.get
+      let path ← b.path.get
+      return ⟨"200 OK", [("Content-Type", "text/html; charset=utf-8"), fileNameHeader path ".html"], Page.exported cfg.css path nb⟩)
+  | p => match p.after? "/b/" with
+    | some name => do
+      match ← book? cfg name with
+      | none => return goTo "/"
+      | some b => do
+        let nb ← b.shown
+        let path ← b.path.get
+        return html (Page.notebook cfg.css cfg.js b.name path nb)
+    | none =>
+      if p == "/open" || p.startsWith "/template/" then
+        if !(ownPage r) then return plain "403 Forbidden" "這個網址只能從 leebook 自己的頁面開\n"
+        else if p == "/open" then
+          let path := value r.query "path"
+          match ← openBook cfg path with
+          | .ok b => return goTo s!"/b/{b.name}"
+          | .error e => browse cfg (Path.parent path) e
+        else
+          let b ← addBook cfg "" (Notebook.template (p.drop 10))
+          return goTo s!"/b/{b.name}"
+      else return plain "404 Not Found" "沒有這一頁\n"
+
+def answer (cfg : Config) (r : Request) : Co Response := do
+  if !(knownHost cfg r) then
+    return plain "403 Forbidden" s!"leebook 不認得這個主機名稱：{value r.headers "host"}（啟動時可以加 --allow-host）\n"
+  if r.method == "GET" then Thread.io (get cfg r)
+  else if r.method == "POST" && r.path == "/api/action" then
+    if !(ownPage r) then return plain "403 Forbidden" "只接受 leebook 自己的頁面送來的要求\n"
+    else
+      match ← Thread.io (book? cfg (value r.query "b")) with
+      | some b => act cfg b r.form
+      | none => return plain "410 Gone" "這份筆記本沒有開著（leebook 重新啟動過？）\n"
+  else return plain "405 Method Not Allowed" "\n"
+
+/-! ### Connections -/
+
+partial def readHead (fd until' : Nat) (acc : String) : Co (Option (String × String)) := do
+  match acc.cut "\r\n\r\n" with
+  | some p => return some p
+  | none =>
+    let more ← if acc.length > 65536 then pure false else waitReadUntil fd until'
+    if !more then return none
+    else match ← Thread.io (Sys.read fd) with
+      | .eof => return none
+      | .wait => readHead fd until' acc
+      | .text t => readHead fd until' (acc ++ t)
+
+/-- `n` bytes; `got`: the pieces so far, latest first. -/
+partial def readBody (fd until' n : Nat) (got : List String) : Co (Option String) := do
+  if n == 0 then return some (String.join got.reverse)
+  else if !(← waitReadUntil fd until') then return none
+  else match ← Thread.io (Sys.read fd) with
+    | .eof => return none
+    | .wait => readBody fd until' n got
+    | .text t => do
+      let k ← Thread.io (C.bytes t)
+      readBody fd until' (n - k.toNat) (t :: got)
+
+/-- The largest request: a notebook with pictures in its text is far smaller. -/
+def bodyLimit : Nat := 200000000
+
+def request (fd : Nat) : Co (Option Request) := do
+  let t ← Thread.io Sys.now
+  match ← readHead fd (t + 30000) "" with
+  | none => return none
+  | some (head, rest) => match Http.parseHead head with
+    | none => return none
+    | some (method, target, headers) =>
+      let hs := headers.map (fun h => (h.1.toLower, h.2))
+      let n := ((value hs "content-length").toNat?).getD 0
+      let k ← Thread.io (do
+        if (value hs "expect").toLower == "100-continue" then
+          let _ ← Sys.write fd "HTTP/1.1 100 Continue\r\n\r\n"
+        C.bytes rest)
+      let body ← if n > bodyLimit then pure none else readBody fd (t + 120000) (n - k.toNat) [rest]
+      let (path, query) := Url.splitFirst target '?'
+      return body.map (fun b => ⟨method, path, pairs (query.getD ""), hs, if n == 0 then [] else pairs b⟩)
+
+/-- What the page sends: things for `leebook_event`. -/
+partial def listen (b : Book) (fd : Nat) (buf : Array UInt8) : Co Unit := do
+  match WebSocket.Frame.decode buf with
+  | some (f, n) =>
+    let rest := buf.extract n buf.size
+    if f.opcode == 8 then return ()
+    else
+      Thread.io (do
+        if f.opcode == 1 then
+          match Json.parse (Utf8.decodeLossy f.payload) with
+          | .ok j => b.kernels.events.modify (fun es => if es.length < 1000 then es ++ [j] else es)
+          | .error _ => pure ()
+        else if f.opcode == 9 then
+          let _ ← C.wsSend (UInt64.ofNat fd) (UInt64.ofNat 10) (Utf8.decodeLossy f.payload)
+          pure ())
+      listen b fd rest
+  | none =>
+    if buf.size > 1000000 then return ()
+    else
+      waitRead fd
+      let bytes ← Thread.io (C.readBytes (UInt64.ofNat fd))
+      let g ← Thread.io C.got
+      if g.toNat == 0 then return () else listen b fd (buf.append bytes)
+
+def webSocket (cfg : Config) (fd : Nat) (r : Request) : Co Unit := do
+  let b ← if knownHost cfg r && ownPage r then Thread.io (book? cfg (value r.query "b")) else pure none
+  match b with
+  | none => Thread.io (send fd (plain "403 Forbidden" "\n"))
+  | some b =>
+    Thread.io (do
+      let key := WebSocket.acceptKey (value r.headers "sec-websocket-key")
+      let _ ← Sys.write fd ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        s!"Sec-WebSocket-Accept: {key}\r\n\r\n")
+      b.pages.modify (fun ps => fd :: ps)
+      match ← b.frame.get with
+      | some j =>
+        let _ ← C.wsSend (UInt64.ofNat fd) (UInt64.ofNat 1) (Json.compress (Book.event "live" [("data", j)]))
+        pure ()
+      | none => pure ())
+    listen b fd Array.empty
+    Thread.io (b.pages.modify (fun ps => ps.filter (fun p => p != fd)))
+
+def connection (cfg : Config) (fd : Nat) : Co Unit := do
+  match ← request fd with
+  | none => pure ()
+  | some r =>
+    if r.path == "/ws" && !(value r.headers "sec-websocket-key").isEmpty then webSocket cfg fd r
+    else
+      let a ← answer cfg r
+      Thread.io (send fd a)
+  Thread.io (Sys.close fd)
+
+partial def accept (cfg : Config) (l : Nat) : Co Unit := do
+  waitRead l
+  match ← Thread.io (do
+    let r ← C.accept (UInt64.ofNat l)
+    Sys.handle r) with
+  | .ok fd => Thread.spawn (connection cfg fd)
+  | .error _ => pure ()
+  accept cfg l
+
+end Server

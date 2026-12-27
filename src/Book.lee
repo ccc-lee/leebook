@@ -1,0 +1,184 @@
+/-!
+Open notebooks: the file, the kernels, the pages that show it, and running
+cells in turn.
+-/
+
+import Page
+import Kernel
+
+open Sys
+
+structure Book where
+  /-- Its name in addresses; no two servers use the same. -/
+  name : String
+  nb : IO.Ref Notebook
+  /-- The file (absolute), or empty. -/
+  path : IO.Ref String
+  /-- Whether the file as it was has been copied to `.bak`. -/
+  backed : IO.Ref Bool
+  kernels : Kernel.Kernels
+  /-- The WebSockets of its pages. -/
+  pages : IO.Ref (List Nat)
+  lock : Thread.Mutex
+  /-- Goes up on a stop: runs that wait since before are dropped. -/
+  epoch : IO.Ref Nat
+  /-- Goes up when the file is read again: cells are not the same ones. -/
+  reads : IO.Ref Nat
+  /-- The running cell and its output so far. -/
+  now : IO.Ref (Option (Nat × Kernel.Sink))
+  /-- The latest canvas frame, for pages that open later. -/
+  frame : IO.Ref (Option Json)
+
+namespace Book
+
+/-- Sends a message to every page. -/
+def tell (pages : IO.Ref (List Nat)) (j : Json) : IO Unit := do
+  let ps ← pages.get
+  if !ps.isEmpty then
+    let text := Json.compress j
+    let left ← ps.filterM (fun fd => isOne (C.wsSend (UInt64.ofNat fd) (UInt64.ofNat 1) text))
+    if left.length != ps.length then pages.set left
+
+def event (type : String) (fields : List (String × Json)) : Json := .obj (("type", .str type) :: fields)
+def cellNo (id : Nat) : String × Json := ("cell", .num (JsonNumber.ofNat id))
+
+def dirOf (path : String) : IO String := do
+  if path.isEmpty then IO.currentDir else return Path.parent path
+
+def new (name dir path : String) (nb : Notebook) : IO Book := do
+  let nb ← IO.mkRef nb
+  let cwd ← dirOf path
+  let path ← IO.mkRef path
+  let backed ← IO.mkRef false
+  let pages ← IO.mkRef []
+  let frame ← IO.mkRef none
+  let kernels ← Kernel.Kernels.new (dir ++ "/" ++ name) cwd (fun j => do
+    frame.set (some j)
+    tell pages (event "live" [("data", j)]))
+  let held ← IO.mkRef false
+  let epoch ← IO.mkRef 0
+  let reads ← IO.mkRef 0
+  let now ← IO.mkRef none
+  return ⟨name, nb, path, backed, kernels, pages, ⟨held⟩, epoch, reads, now, frame⟩
+
+def cell? (b : Book) (id : Nat) : IO (Option Cell) := do
+  let nb ← b.nb.get
+  return nb.cell? id
+
+def update (b : Book) (id : Nat) (f : Cell → Cell) : IO Unit := b.nb.modify (fun nb => nb.update id f)
+
+/-- The cells to show: the running one with what it has printed so far. -/
+def shown (b : Book) : IO Notebook := do
+  let nb ← b.nb.get
+  match ← b.now.get with
+  | none => return nb
+  | some (id, s) =>
+    let (o, e) ← s.text
+    return nb.update id (fun c => { c with out := o, err := e, saved := none })
+
+/-! ### Running -/
+
+def tellDone (b : Book) (id : Nat) : IO Unit := do
+  match ← b.cell? id with
+  | none => pure ()
+  | some c => tell b.pages (event "done" [cellNo id, ("status", .str (Page.status c)), ("lang", .str c.lang),
+      ("out", .str (Page.output c))])
+
+/-- Runs one cell now; the caller holds the lock. -/
+def runCell (b : Book) (id : Nat) : Co Unit := do
+  match ← Thread.io (b.cell? id) with
+  | none => return ()
+  | some c =>
+    let reads ← Thread.io b.reads.get
+    let sink ← Thread.io (do
+      let lang := (magic? c.source).getD c.lang
+      b.update id (fun c => { c with lang := lang })
+      tell b.pages (event "start" [cellNo id])
+      let s ← Kernel.Sink.new (fun isErr t =>
+        tell b.pages (event "out" [cellNo id, ("text", .str t), ("err", .bool isErr)]))
+      b.now.set (some (id, s))
+      return s)
+    let t0 ← Thread.io Sys.now
+    let nb ← Thread.io b.nb.get
+    let ok ← Kernel.run b.kernels sink nb.cells id
+    Thread.io (do
+      b.now.set none
+      let same ← b.reads.get
+      if same == reads then
+        let t1 ← Sys.now
+        let (o, e) ← sink.text
+        let n := (← b.nb.get).count + 1
+        b.nb.modify (fun nb => { nb with count := n })
+        b.update id (fun c => { c with
+          out := o, err := e, ok := ok, saved := none, count := some n, ms := some (t1 - t0), busy := false })
+        b.tellDone id)
+
+/-- Runs cells one after another, unless the user stops them meanwhile. -/
+def runAll (b : Book) (ids : List Nat) : Co Unit := do
+  let epoch ← Thread.io b.epoch.get
+  Thread.io (do
+    for id in ids do
+      b.update id (fun c => { c with busy := true })
+    tell b.pages (event "wait" [("cells", .arr (ids.map (fun i => .num (JsonNumber.ofNat i))))]))
+  for id in ids do
+    b.lock.lock
+    let now ← Thread.io b.epoch.get
+    if now == epoch then b.runCell id
+    else Thread.io (do
+      b.update id (fun c => { c with busy := false })
+      b.tellDone id)
+    b.lock.unlock
+
+def stop (b : Book) : Co Bool := do
+  Thread.io (b.epoch.modify (· + 1))
+  b.kernels.stop
+
+def restart (b : Book) : IO Unit := do
+  b.epoch.modify (· + 1)
+  b.kernels.restart
+
+/-! ### Files -/
+
+/-- `~/x` in the home directory. -/
+def expand (p : String) : IO String := do
+  match p.trim.after? "~/" with
+  | some r => return ((← IO.getEnv "HOME").getD "~") ++ "/" ++ r
+  | none => return p.trim
+
+/-- The absolute path, also of a file that is not there yet. -/
+def absolute (p : String) : IO String := do
+  let p ← expand p
+  let r ← C.realPath p
+  if !r.isEmpty then return r
+  let d := Path.parent p
+  let r ← C.realPath (if d.isEmpty then "." else d)
+  return if r.isEmpty then p else (if r == "/" then "" else r) ++ "/" ++ Path.fileName p
+
+/-- Writes the notebook to `path`; what the file held before the first time
+stays as `.bak`. -/
+def save (b : Book) (path : String) : IO (Except String Unit) := do
+  let backed ← b.backed.get
+  let old ← b.path.get
+  if !(backed && old == path) then
+    match ← IO.FS.readFile path with
+    | .ok s =>
+      let _ ← IO.FS.writeFile (path ++ ".bak") s
+      pure ()
+    | .error _ => pure ()
+  match ← IO.FS.writeFile path (← b.nb.get).render with
+  | .error e => return Except.error s!"儲存失敗：{e}"
+  | .ok _ =>
+    b.backed.set true
+    b.path.set path
+    b.kernels.cwd.set (← dirOf path)
+    return Except.ok ()
+
+/-- Reads the file again, dropping changes that were not saved. -/
+def reload (b : Book) (nb : Notebook) : IO Unit := do
+  b.reads.modify (· + 1)
+  b.restart
+  b.backed.set false
+  b.frame.set none
+  b.nb.set nb
+
+end Book

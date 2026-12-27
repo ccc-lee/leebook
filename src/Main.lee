@@ -1,0 +1,90 @@
+/-!
+leebook: opens, edits and runs `.ipynb` notebooks whose cells are Lean,
+Python, Rust, JavaScript or Lee, in a browser on the same computer.
+-/
+
+import Server
+import Std.Args
+
+def specs : List Args.Spec :=
+  [Args.option "file" 'f' "PATH" "要開的筆記本或資料夾（也可以直接寫在最後）",
+   Args.option "port" 'p' "PORT" "預設 8766",
+   Args.option "host" 'H' "HOST" "預設 127.0.0.1，只有這台電腦連得到",
+   Args.option "lang" 'l' "LANG" "新筆記本的語言：lean、python、rust、javascript、lee",
+   Args.optionLong "allow-host" "NAME" "另外接受的主機名稱（反向代理用，可重複）",
+   Args.flag "help" 'h' "顯示說明",
+   Args.flag "version" 'V' "顯示版本"]
+
+def version : String := "0.5.0"
+
+def usage : String :=
+  "leebook — 多語言 ipynb 筆記本（Lean / Python / Rust / JavaScript / Lee），用 Lee 寫成\n\n" ++
+  Args.usage "leebook" "[選項] [筆記本.ipynb | 資料夾]" specs
+
+/-- Opens what the user named; the first page's address. -/
+def start (cfg : Server.Config) (file lang : String) : IO (Except String String) := do
+  if file.isEmpty then
+    let b ← Server.addBook cfg "" (Notebook.demo lang)
+    return Except.ok s!"/b/{b.name}"
+  let path ← Book.absolute file
+  if (← IO.FS.isDir path) then return Except.ok ("/browse?dir=" ++ Url.encode path)
+  let there ← IO.FS.exists path
+  let b ← if there then Server.openBook cfg path else do
+    let b ← Server.addBook cfg path (Notebook.demo lang)
+    pure (Except.ok b)
+  return b.map (fun b => s!"/b/{b.name}")
+
+def serve (p : Args.Parsed) (port : Nat) : IO UInt32 := do
+  let host := p.getD "host" "127.0.0.1"
+  C.init
+  let l ← C.listen host (UInt64.ofNat port)
+  match ← Sys.handle l with
+  | .error e =>
+    IO.eprintln s!"leebook: 不能在 {host}:{port} 上開啟：{e}（換一個埠：--port 8767）"
+    return 1
+  | .ok fd =>
+    let port ← C.port (UInt64.ofNat fd)
+    let dir ← C.tempDir
+    let css ← C.asset "leebook.css"
+    let js ← C.asset "leebook.js"
+    let books ← IO.mkRef []
+    let made ← IO.mkRef 0
+    let first ← IO.mkRef "/"
+    let cfg : Server.Config := ⟨host, port.toNat, p.getAll "allow-host", dir, dir.takeRight 6, css, js, first, books, made⟩
+    let file := (p.get? "file").getD (p.positional.getD 0 "")
+    let r ← start cfg file (langName (p.getD "lang" "lean"))
+    let code ← match r with
+      | .error e => do
+        IO.eprintln s!"leebook: {e}"
+        pure 1
+      | .ok url => do
+        first.set url
+        IO.println s!"leebook: http://{if host.contains ':' then "[" ++ host ++ "]" else host}:{port.toNat}/"
+        if !(host.isOneOf ["127.0.0.1", "localhost", "::1"]) then
+          IO.eprintln "注意：連得到這個位址的人都能在這台電腦上執行程式"
+        Sys.run (Server.accept cfg fd)
+        pure 0
+    C.procFreeAll
+    if !dir.isEmpty then
+      let _ ← IO.FS.removeAll dir
+    return UInt32.ofNat code
+
+def main (args : List String) : IO UInt32 := do
+  match Args.parse specs args with
+  | .error e =>
+    IO.eprintln s!"leebook: {e}\n\n{usage}"
+    return 2
+  | .ok p =>
+    if p.flag "help" then
+      IO.println usage
+      return 0
+    if p.flag "version" then
+      IO.println s!"leebook {version}"
+      return 0
+    match (p.getD "port" "8766").toNat? with
+    | some n => if n < 65536 then serve p n else badPort
+    | none => badPort
+where
+  badPort : IO UInt32 := do
+    IO.eprintln "leebook: --port 要是 0 到 65535 的數字"
+    return 2

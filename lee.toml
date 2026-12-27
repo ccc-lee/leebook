@@ -1,0 +1,9 @@
+[package]
+name = "leebook"
+version = "0.5.0"
+description = "Multi-language ipynb notebooks (Lean, Python, Rust, JavaScript, Lee), served by a program written in Lee"
+main = "src/Main.lee"
+
+[ffi]
+build = ["native/leebook.c"]
+run = ["native/leebook.c"]

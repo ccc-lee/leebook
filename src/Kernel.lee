@@ -1,0 +1,527 @@
+/-!
+Running cells. Python and JavaScript keep a process each per notebook; Lean,
+Rust and Lee start one program per run.
+-/
+
+import Sys
+import Lang
+
+namespace Kernel
+
+open Sys
+
+/-! ### Where output goes -/
+
+/-- More than this from one run is not kept. -/
+def outputLimit : Nat := 2000000
+
+/-- What a run has printed so far, latest first. -/
+structure Sink where
+  out : IO.Ref (List String)
+  err : IO.Ref (List String)
+  size : IO.Ref Nat
+  /-- Told about every piece: whether it is an error, and the text. -/
+  tell : Bool → String → IO Unit
+
+def Sink.new (tell : Bool → String → IO Unit) : IO Sink := do
+  let out ← IO.mkRef []
+  let err ← IO.mkRef []
+  let size ← IO.mkRef 0
+  return ⟨out, err, size, tell⟩
+
+def Sink.put (s : Sink) (isErr : Bool) (t : String) : IO Unit := do
+  let n ← s.size.get
+  if t.isEmpty || n > outputLimit then pure ()
+  else
+    let over := n + t.length > outputLimit
+    let t := if over then t.take (outputLimit - n) ++ "\n…（輸出太長，後面省略）\n" else t
+    s.size.set (if over then outputLimit + 1 else n + t.length)
+    (if isErr then s.err else s.out).modify (fun l => t :: l)
+    s.tell isErr t
+
+def Sink.text (s : Sink) : IO (String × String) := do
+  let o ← s.out.get
+  let e ← s.err.get
+  return (String.join o.reverse, String.join e.reverse)
+
+/-! ### One notebook's kernels -/
+
+/-- A process that runs cell after cell. -/
+structure Repl where
+  proc : Proc
+  input : Nat
+  out : Nat
+  err : Nat
+  ctl : Nat
+  /-- The start of an answer whose rest has not come. -/
+  part : IO.Ref String
+
+structure Kernels where
+  /-- A directory for the programs, only this user's. -/
+  dir : String
+  /-- The notebook's directory, where cells run. -/
+  cwd : IO.Ref String
+  python : IO.Ref (Option Repl)
+  javascript : IO.Ref (Option Repl)
+  /-- The process of the current run, and whether it survives a stop. -/
+  running : IO.Ref (Option (Proc × Bool))
+  /-- Counts runs, so that a late message about an old one is noticed. -/
+  serial : IO.Ref Nat
+  /-- The user has asked the current run to stop. -/
+  stopped : IO.Ref Bool
+  /-- What the page sent with `leebookSend`, not yet read. -/
+  events : IO.Ref (List Json)
+  /-- Shows a frame on the page's canvas. -/
+  live : Json → IO Unit
+
+def Kernels.new (dir cwd : String) (live : Json → IO Unit) : IO Kernels := do
+  let _ ← IO.FS.createDirAll dir
+  let cwd ← IO.mkRef cwd
+  let py ← IO.mkRef none
+  let js ← IO.mkRef none
+  let running ← IO.mkRef none
+  let serial ← IO.mkRef 0
+  let stopped ← IO.mkRef false
+  let events ← IO.mkRef []
+  return ⟨dir, cwd, py, js, running, serial, stopped, events, live⟩
+
+def Kernels.slots (k : Kernels) : List (IO.Ref (Option Repl)) := [k.python, k.javascript]
+
+/-- Ends the processes; the next run starts new ones. -/
+def Kernels.restart (k : Kernels) : IO Unit := do
+  k.stopped.set true
+  let busy ← k.running.get
+  match busy with
+  | some (p, _) => p.kill -- whoever runs it notices, and cleans up
+  | none => pure ()
+  for slot in k.slots do
+    match ← slot.get with
+    | some r =>
+      if (busy.map (fun b => b.1.h)) != some r.proc.h then
+        slot.set none
+        r.proc.free
+    | none => pure ()
+  k.events.set []
+
+/-- Stops the current run: whether there was one. A process that keeps state
+is asked first and ended when it does not listen. -/
+def Kernels.stop (k : Kernels) : Co Bool := do
+  match ← Thread.io k.running.get with
+  | none => return false
+  | some (p, keeps) =>
+    Thread.io (k.stopped.set true)
+    if !keeps then Thread.io p.kill
+    else
+      Thread.io p.interrupt
+      let n ← Thread.io k.serial.get
+      let t ← Thread.io Sys.now
+      Thread.spawn (do
+        waitTime (t + 3000)
+        Thread.io (do
+          let now ← k.serial.get
+          let r ← k.running.get
+          if now == n && r.isSome then p.kill))
+    return true
+
+/-! ### Programs that run once -/
+
+/-- Splits what has come into whole lines and the rest. -/
+def wholeLines (s : String) : List String × String :=
+  let parts := s.splitOn "\n"
+  (parts.dropLast, parts.getLastD "")
+
+/-- Reads what is there; `false` when the pipe has ended. -/
+def pull (fd : Nat) (part : IO.Ref String) (line : String → IO Unit) : IO Bool := do
+  match ← Sys.read fd with
+  | .wait => return true
+  | .eof =>
+    let p ← part.get
+    part.set ""
+    if !p.isEmpty then line p
+    return false
+  | .text t =>
+    let p ← part.get
+    let (ls, rest) := wholeLines (p ++ t)
+    part.set rest
+    ls.forM (fun l => line (l ++ "\n"))
+    return true
+
+partial def pullAll (fd : Nat) (part : IO.Ref String) (line : String → IO Unit) (rounds : Nat) : IO Unit := do
+  let more ← pull fd part line
+  let g ← C.got
+  if more && g.toNat == 2 && rounds > 0 then pullAll fd part line (rounds - 1)
+  else
+    let p ← part.get
+    part.set ""
+    if !p.isEmpty then line p
+
+partial def follow (p : Proc) (fds : List (Nat × IO.Ref String × (String → IO Unit))) : Co Nat := do
+  Thread.waitUntil (do
+    let s ← p.status?
+    if s.isSome then return true
+    let mut any := false
+    for (fd, _, _) in fds do
+      if (← isOne (C.ready (UInt64.ofNat fd))) then any := true
+    return any)
+  match ← Thread.io p.status? with
+  | some s =>
+    Thread.io (fds.forM (fun f => pullAll f.1 f.2.1 f.2.2 4000))
+    return s
+  | none =>
+    let open' ← Thread.io (fds.filterM (fun f => pull f.1 f.2.1 f.2.2))
+    follow p open'
+
+/-- Runs a program to its end, handing over its output line by line; the exit
+status, or why it could not start. -/
+def once (k : Kernels) (argv env : List String) (out err : String → IO Unit) : Co (Except String Nat) := do
+  if (← Thread.io k.stopped.get) then return Except.error ""
+  let cwd ← Thread.io k.cwd.get
+  match ← Thread.io (Sys.spawn argv env cwd false) with
+  | .error e => return Except.error e
+  | .ok p =>
+    Thread.io (k.running.set (some (p, false)))
+    let o ← Thread.io (p.fd 1)
+    let e ← Thread.io (p.fd 2)
+    let po ← Thread.io (IO.mkRef "")
+    let pe ← Thread.io (IO.mkRef "")
+    let s ← follow p [(o, po, out), (e, pe, err)]
+    Thread.io (do
+      k.running.set none
+      p.free)
+    return Except.ok s
+
+/-- Runs a program and gives back all it printed. -/
+def collect (k : Kernels) (argv env : List String) : Co (Except String (Nat × String)) := do
+  let all ← Thread.io (IO.mkRef [])
+  let keep := fun (l : String) => all.modify (fun ls => l :: ls)
+  match ← once k argv env keep keep with
+  | .error e => return Except.error e
+  | .ok s =>
+    let ls ← Thread.io all.get
+    return Except.ok (s, String.join ls.reverse)
+
+/-- A frame for the canvas that a program printed as a line. -/
+def liveLine (l : String) : Option Json :=
+  let l := l.trimRight
+  let r := match l.after? "LEEBOOK_LIVE:" with
+    | some r => some r
+    | none => l.after? "RUBOOK_LIVE:"
+  r.bind (fun r => match Json.parse r with
+    | .ok j => some j
+    | .error _ => none)
+
+/-- Puts a line in the sink, or on the canvas. -/
+def show' (k : Kernels) (s : Sink) (isErr : Bool) (l : String) : IO Unit := do
+  match if isErr then none else liveLine l with
+  | some j => k.live j
+  | none => s.put isErr l
+
+/-- Whether the run succeeded, once a program has ended. -/
+def verdict (k : Kernels) (s : Sink) (r : Except String Nat) : IO Bool := do
+  let stopped ← k.stopped.get
+  if stopped then
+    s.put true "已停止\n"
+    return false
+  match r with
+  | .error e =>
+    s.put true e
+    return false
+  | .ok n =>
+    if n > 128 then s.put true s!"程式被訊號 {n - 128} 中止\n"
+    return n == 0
+
+/-! ### Rust -/
+
+def writeFile (path text : String) : IO (Except String Unit) := do
+  match ← IO.FS.writeFile path text with
+  | .ok _ => return Except.ok ()
+  | .error e => return Except.error (toString e ++ "\n")
+
+def failWith (s : Sink) (e : String) : Co Bool := do
+  Thread.io (s.put true e)
+  return false
+
+/-- Passes lines on once `Lang.mark` has gone by. -/
+def afterMark (seen : IO.Ref Bool) (before : IO.Ref (List String)) (f : String → IO Unit) (l : String) : IO Unit := do
+  if (← seen.get) then f l
+  else match l.cut Lang.mark with
+    | some _ => seen.set true
+    | none => before.modify (fun ls => (l :: ls).take 200)
+
+def runRust (k : Kernels) (s : Sink) (cells : List Cell) (id : Nat) : Co Bool := do
+  let (src, places) := Lang.rust (Lang.upTo cells "rust" id)
+  let file := k.dir ++ "/cell.rs"
+  let bin := k.dir ++ "/cell-rust"
+  let shift ← Thread.io (IO.mkRef 0)
+  let put := fun (isErr : Bool) (l : String) => do
+    let l ← Lang.relocate file places shift l
+    show' k s isErr l
+  match ← Thread.io (writeFile file src) with
+  | .error e => failWith s e
+  | .ok _ =>
+    match ← collect k ["rustc", "--edition", "2021", "-C", "debuginfo=0", "-o", bin, file] [] with
+    | .error e => Thread.io (verdict k s (Except.error e))
+    | .ok (0, _) =>
+      let seenO ← Thread.io (IO.mkRef false)
+      let seenE ← Thread.io (IO.mkRef false)
+      let early ← Thread.io (IO.mkRef [])
+      let drop ← Thread.io (IO.mkRef [])
+      let r ← once k [bin] [] (afterMark seenO drop (put false)) (afterMark seenE early (put true))
+      Thread.io (do
+        if !(← seenE.get) && !(← k.stopped.get) then
+          s.put true "前面的 cell 執行到一半就結束了：\n"
+          let ls ← early.get
+          ls.reverse.forM (put true)
+        verdict k s r)
+    | .ok (_, text) =>
+      Thread.io (do
+        for l in (wholeLines text).1 do
+          put true (l ++ "\n")
+        let _ ← verdict k s (Except.ok 1)
+        return false)
+
+/-! ### Lee -/
+
+/-- Runs the cells; when an earlier one has an error, again without it. -/
+partial def leeGo (k : Kernels) (s : Sink) (cells : List Cell) (skip : List Nat) : Co Bool := do
+  let (src, places) := Lang.lee cells skip
+  let file := k.dir ++ "/cell.lee"
+  let start := ((places.getLast?).map (fun (p : Lang.Place) => p.start + 1)).getD 1
+  let shift ← Thread.io (IO.mkRef 0)
+  let errs ← Thread.io (IO.mkRef [])
+  match ← Thread.io (writeFile file src) with
+  | .error e => failWith s e
+  | .ok _ =>
+    let r ← once k ["lee", "run", "--eval-from", toString start, file] []
+      (fun l => do
+        let l ← Lang.relocate file places shift l
+        show' k s false l)
+      (fun l => errs.modify (fun ls => l :: ls))
+    let text := String.join (← Thread.io errs.get).reverse
+    match Lang.blamed file places text with
+    | some nth => leeGo k s cells (nth :: skip)
+    | none => Thread.io (do
+      for l in (text.splitOn "\n").dropLast do
+        s.put true ((← Lang.relocate file places shift l) ++ "\n")
+      let ok ← verdict k s r
+      if !ok && !skip.isEmpty then
+        let which := ", ".intercalate (skip.reverse.map toString)
+        s.put true s!"（前面第 {which} 個 Lee cell 有錯，沒有算進來）\n"
+      return ok)
+
+def runLee (k : Kernels) (s : Sink) (cells : List Cell) (id : Nat) : Co Bool :=
+  leeGo k s (Lang.upTo cells "lee" id) []
+
+/-! ### Lean -/
+
+/-- Compiles a module; its messages go to `put`. -/
+def compileLean (k : Kernels) (m : Lang.Module) (env : List String) (put : String → IO Unit) : Co (Except String Nat) := do
+  let base := k.dir ++ "/" ++ m.name
+  match ← Thread.io (writeFile (base ++ ".lean") m.src) with
+  | .error e => return Except.error e
+  | .ok _ => once k ["lean", "-R", k.dir, "-o", base ++ ".olean", base ++ ".lean"] env put put
+
+/-- Where Lean finds modules: ours, those rupm has, and the user's own. -/
+def leanPath (k : Kernels) (imports : List String) : Co String := do
+  let rupm ← if imports.isEmpty then pure "" else do
+    match ← collect k (["rupm", "lean-path"] ++ imports) [] with
+    | .ok (0, t) => pure t.trim
+    | _ => pure ""
+  let own ← Thread.io (IO.getEnv "LEAN_PATH")
+  return ":".intercalate ([k.dir, rupm, own.getD ""].filter (fun p => !p.isEmpty))
+
+/-- The modules before the current cell, those that compile. -/
+partial def leanBefore (k : Kernels) (path : String) (prev : Lang.Module) (nth : Nat) (cells : List Cell) (bad : List Nat) :
+    Co (Lang.Module × List Nat) := do
+  match cells with
+  | [] => return (prev, bad)
+  | c :: rest =>
+    let m := Lang.lean prev nth false c
+    let base := k.dir ++ "/" ++ m.name
+    let have' ← Thread.io (IO.FS.exists (base ++ ".olean"))
+    let failed ← Thread.io (IO.FS.exists (base ++ ".bad"))
+    if !have' && !failed then
+      let r ← compileLean k m [s!"LEAN_PATH={path}"] (fun _ => pure ())
+      let stopped ← Thread.io k.stopped.get
+      match r with
+      | .ok 0 => pure ()
+      | .ok _ => if stopped then pure () else Thread.io (do
+          let _ ← IO.FS.writeFile (base ++ ".bad") ""
+          pure ())
+      | .error _ => pure ()
+    if (← Thread.io (IO.FS.exists (base ++ ".olean"))) then leanBefore k path m (nth + 1) rest bad
+    else leanBefore k path prev (nth + 1) rest (nth :: bad)
+
+/-- Runs the `main` of a compiled module. -/
+def leanMain (k : Kernels) (s : Sink) (name : String) (env : List String) (put : String → IO Unit) :
+    Co (Except String Nat) := do
+  let start := k.dir ++ "/Start.lean"
+  match ← Thread.io (writeFile start s!"import {name}\n") with
+  | .error e => return Except.error e
+  | .ok _ => once k ["lean", "--run", start] env put (fun l => show' k s true l)
+
+def runLean (k : Kernels) (s : Sink) (cells : List Cell) (id : Nat) : Co Bool := do
+  let all := Lang.upTo cells "lean" id
+  let imports := all.flatMap (fun c => (c.source.lines.filterMap (fun l => l.after? "import ")).map String.trim)
+  let path ← leanPath k imports
+  let env := [s!"LEAN_PATH={path}"]
+  let (prev, bad) ← leanBefore k path default 1 all.dropLast []
+  let m := Lang.lean prev all.length true (all.getLastD default)
+  let file := k.dir ++ "/" ++ m.name ++ ".lean"
+  let shift ← Thread.io (IO.mkRef 0)
+  let put := fun (l : String) => do
+    let l ← Lang.relocate file [m.place] shift l
+    show' k s false l
+  let r ← compileLean k m env put
+  let good := match r with
+    | .ok 0 => m.hasMain
+    | _ => false
+  let r ← if good then leanMain k s m.name env put else pure r
+  Thread.io (do
+    let ok ← verdict k s r
+    if !ok && !bad.isEmpty then
+      let which := ", ".intercalate (bad.reverse.map toString)
+      s.put true s!"（前面第 {which} 個 Lean cell 沒有通過，沒有算進來）\n"
+    return ok)
+
+/-! ### Python and JavaScript -/
+
+def startRepl (k : Kernels) (lang : String) : IO (Except String Repl) := do
+  let (name, prog, dflt) := if lang == "python" then ("kernel.py", "LEEBOOK_PYTHON", "python3") else ("kernel.js", "LEEBOOK_NODE", "node")
+  let file := k.dir ++ "/" ++ name
+  match ← writeFile file (← C.asset name) with
+  | .error e => return Except.error e
+  | .ok _ =>
+    let cmd ← IO.getEnv prog
+    let env := if lang == "python" then ["MPLBACKEND=Agg", "PYTHONDONTWRITEBYTECODE=1"] else []
+    match ← Sys.spawn [cmd.getD dflt, file] env (← k.cwd.get) true with
+    | .error e => return Except.error e
+    | .ok p =>
+      let i ← p.fd 0
+      let o ← p.fd 1
+      let e ← p.fd 2
+      let c ← p.fd 3
+      let part ← IO.mkRef ""
+      return Except.ok ⟨p, i, o, e, c, part⟩
+
+/-- Answers `leebook_event`: waits for something from the page. -/
+def answerEvent (k : Kernels) (r : Repl) (run : Nat) (n : Json) (wait : Nat) : Co Unit := do
+  let t ← Thread.io Sys.now
+  let isOld : IO Bool := do
+    let s ← k.serial.get
+    return s != run
+  Thread.waitUntil (do
+    if (← isOld) then return true
+    let es ← k.events.get
+    if !es.isEmpty then return true
+    isOne (C.timer (UInt64.ofNat (t + wait))))
+  Thread.io (do
+    if !(← isOld) then
+      let es ← k.events.get
+      k.events.set es.tail
+      let _ ← Sys.write r.input (Json.compress (.obj [("event", es.headD .null), ("n", n)]) ++ "\n")
+      pure ())
+
+def readText (fd : Nat) (f : String → IO Unit) : IO Unit := do
+  match ← Sys.read fd with
+  | .text t => f t
+  | _ => pure ()
+
+/-- Everything that is there now. -/
+partial def drain (fd : Nat) (f : String → IO Unit) (rounds : Nat) : IO Unit := do
+  match ← Sys.read fd with
+  | .text t =>
+    f t
+    if rounds > 0 then drain fd f (rounds - 1)
+  | _ => pure ()
+
+def seconds (j : Json) : Nat :=
+  match j.getNum? with
+  | some n => (((n.toString.splitOn ".").getD 0 "").toNat?).getD 0
+  | none => 0
+
+/-- Acts on the kernel's messages; `some ok` when the cell is done. -/
+def onMessages (k : Kernels) (r : Repl) (run : Nat) (ls : List String) : Co (Option Bool) := do
+  let mut done : Option Bool := none
+  for l in ls do
+    match Json.parse l with
+    | .error _ => pure ()
+    | .ok j =>
+      match j.get? "live" with
+      | some f => Thread.io (k.live f)
+      | none => match j.get? "event" with
+        | some w => Thread.spawn (answerEvent k r run ((j.get? "n").getD .null) (seconds w * 1000))
+        | none => done := (j.get? "done").bind Json.getBool?
+  return done
+
+partial def replGo (k : Kernels) (s : Sink) (r : Repl) (run : Nat) : Co (Option Bool) := do
+  Thread.waitUntil (do
+    let a ← isOne (C.ready (UInt64.ofNat r.out))
+    let b ← isOne (C.ready (UInt64.ofNat r.err))
+    let c ← isOne (C.ready (UInt64.ofNat r.ctl))
+    let d ← r.proc.status?
+    return a || b || c || d.isSome)
+  Thread.io (readText r.out (s.put false))
+  Thread.io (readText r.err (s.put true))
+  let ended ← Thread.io r.proc.status?
+  Thread.io (readText r.ctl (fun t => r.part.modify (fun p => p ++ t)))
+  let (ls, rest) := wholeLines (← Thread.io r.part.get)
+  Thread.io (r.part.set rest)
+  let done ← onMessages k r run ls
+  if done.isSome || ended.isSome then
+    Thread.io (drain r.out (s.put false) 4000)
+    Thread.io (drain r.err (s.put true) 4000)
+    return done
+  replGo k s r run
+
+def runRepl (k : Kernels) (s : Sink) (c : Cell) : Co Bool := do
+  let slot := if c.lang == "python" then k.python else k.javascript
+  let current ← Thread.io slot.get
+  let started ← match current with
+    | some r => pure (Except.ok r)
+    | none => Thread.io (startRepl k c.lang)
+  match started with
+  | .error e => failWith s e
+  | .ok r =>
+    let run ← Thread.io k.serial.get
+    Thread.io (do
+      slot.set (some r)
+      -- What was printed after the last cell had ended belongs to no cell.
+      drain r.out (fun _ => pure ()) 1000
+      drain r.err (fun _ => pure ()) 1000
+      k.running.set (some (r.proc, true))
+      let _ ← Sys.write r.input (Json.compress (.obj [("run", .str (Lang.body c)), ("cell", .num (JsonNumber.ofNat c.id))]) ++ "\n")
+      pure ())
+    let done ← replGo k s r run
+    Thread.io (do
+      k.running.set none
+      match done with
+      | some ok => return ok
+      | none =>
+        slot.set none
+        r.proc.free
+        s.put true (if (← k.stopped.get) then "已停止，變數都清空了\n" else "kernel 意外結束，變數都清空了\n")
+        return false)
+
+/-! ### Any cell -/
+
+/-- Runs cell `id`; whether it succeeded. One at a time per notebook. -/
+def run (k : Kernels) (s : Sink) (cells : List Cell) (id : Nat) : Co Bool := do
+  Thread.io (do
+    k.serial.modify (· + 1)
+    k.stopped.set false)
+  let ok ← match cells.find? (fun c => c.id == id) with
+    | none => pure false
+    | some c =>
+      if Lang.noexec c || c.source.trim.isEmpty then pure true
+      else match c.lang with
+        | "python" => runRepl k s c
+        | "javascript" => runRepl k s c
+        | "rust" => runRust k s cells id
+        | "lee" => runLee k s cells id
+        | "lean" => runLean k s cells id
+        | l => failWith s s!"leebook 不能執行 {l}\n"
+  Thread.io (k.serial.modify (· + 1))
+  return ok
+
+end Kernel

@@ -1,0 +1,29 @@
+import Markdown
+
+def show' (s : String) : IO Unit := IO.println (Markdown.render (fun n => if n == "a.png" then some "data:x" else none) s)
+
+def main : IO Unit := do
+  show' "# 標題 A & B\n\n一段 **粗** *斜* `a<b` ~~刪~~\n第二行"
+  show' "- 一\n- 二\n  - 二之一\n- [x] 三\n\n1. a\n2. b"
+  show' "|甲|乙|\n|:-:|--:|\n|1|x\\|y|\n\n後"
+  show' "```mermaid\ngraph LR\n A-->B\n```\n```python\nx = 1 < 2\n```"
+  show' "$a_1 * b_1$ 與 $$x^2$$，花費 $5 和 $6\n\n$$\n\\int_0^1 *x*\n$$"
+  show' "[站](https://a.b/c_d) [壞](javascript:alert(1)) ![圖](attachment:a.png) https://x.y/z_1"
+  show' "> 引言\n> 二\n\n---\n<script>alert(1)</script>"
+  show' "snake_case_name 2 * 3 * 4 \\*不斜\\*"
+  IO.println (toString (Markdown.headings "# a\n```\n# no\n```\n## b *c*".lines))
+
+-- expect: <h1 id="標題-a-b">標題 A &amp; B</h1><p>一段 <strong>粗</strong> <em>斜</em> <code>a&lt;b</code> <del>刪</del>
+-- expect: 第二行</p>
+-- expect: <ul><li>一</li><li>二<ul><li>二之一</li></ul></li><li><input type="checkbox" checked disabled> 三</li></ul><ol><li>a</li><li>b</li></ol>
+-- expect: <div class="nb-table-wrap"><table class="nb-table"><tr><th style="text-align:center">甲</th><th style="text-align:right">乙</th></tr><tr><td style="text-align:center">1</td><td style="text-align:right">x|y</td></tr></table></div><p>後</p>
+-- expect: <pre class="mermaid">graph LR
+-- expect:  A--&gt;B</pre><pre class="nb-code">x = 1 &lt; 2</pre>
+-- expect: <p>$a_1 * b_1$ 與 $$x^2$$，花費 $5 和 $6</p><div class="math display">$$
+-- expect: \int_0^1 *x*
+-- expect: $$</div>
+-- expect: <p><a href="https://a.b/c_d" target="_blank" rel="noopener">站</a> 壞) <img src="data:x" alt="圖"> <a href="https://x.y/z_1" target="_blank" rel="noopener">https://x.y/z_1</a></p>
+-- expect: <blockquote><p>引言
+-- expect: 二</p></blockquote><hr><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>
+-- expect: <p>snake_case_name 2 * 3 * 4 *不斜*</p>
+-- expect: [(1, a), (2, b *c*)]

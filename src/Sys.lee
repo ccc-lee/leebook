@@ -1,0 +1,148 @@
+/-!
+The system calls of `native/leebook.c`, and the scheduler: `Std.Thread`'s
+fibers, sleeping in `poll` when all of them wait.
+-/
+
+import Std.Thread
+
+namespace C
+
+@[extern_c "lb_init"] opaque init : IO Unit
+@[extern_c "lb_err"] opaque err : IO String
+@[extern_c "lb_now"] opaque now : IO UInt64
+@[extern_c "lb_ready"] opaque ready (fd : UInt64) : IO UInt64
+@[extern_c "lb_timer"] opaque timer (t : UInt64) : IO UInt64
+@[extern_c "lb_idle"] opaque idle : IO UInt64
+@[extern_c "lb_listen"] opaque listen (host : String) (port : UInt64) : IO UInt64
+@[extern_c "lb_port"] opaque port (fd : UInt64) : IO UInt64
+@[extern_c "lb_accept"] opaque accept (fd : UInt64) : IO UInt64
+@[extern_c "lb_got"] opaque got : IO UInt64
+@[extern_c "lb_read"] opaque read (fd : UInt64) : IO String
+@[extern_c "lb_read_bytes"] opaque readBytes (fd : UInt64) : IO (Array UInt8)
+@[extern_c "lb_write"] opaque write (fd : UInt64) (s : String) : IO UInt64
+@[extern_c "lb_ws_send"] opaque wsSend (fd op : UInt64) (s : String) : IO UInt64
+@[extern_c "lb_bytes"] opaque bytes (s : String) : IO UInt64
+@[extern_c "lb_close"] opaque close (fd : UInt64) : IO Unit
+@[extern_c "lb_spawn"] opaque spawn (argv env cwd : String) (talk : UInt64) : IO UInt64
+@[extern_c "lb_proc_fd"] opaque procFd (h k : UInt64) : IO UInt64
+@[extern_c "lb_proc_status"] opaque procStatus (h : UInt64) : IO UInt64
+@[extern_c "lb_proc_signal"] opaque procSignal (h sig : UInt64) : IO Unit
+@[extern_c "lb_proc_free"] opaque procFree (h : UInt64) : IO Unit
+@[extern_c "lb_proc_free_all"] opaque procFreeAll : IO Unit
+@[extern_c "lb_temp_dir"] opaque tempDir : IO String
+@[extern_c "lb_real_path"] opaque realPath (p : String) : IO String
+@[extern_c "lb_asset"] opaque asset (name : String) : IO String
+
+end C
+
+namespace Sys
+
+abbrev Co := Thread.Co
+
+/-- Milliseconds of a clock that never goes back. -/
+def now : IO Nat := do
+  let t ← C.now
+  return t.toNat
+
+/-- `C`'s way to return a handle or fail: the value plus one, or zero. -/
+def handle (r : UInt64) : IO (Except String Nat) := do
+  if r.toNat == 0 then return Except.error (← C.err)
+  return Except.ok (r.toNat - 1)
+
+def isOne (x : IO UInt64) : IO Bool := do
+  let r ← x
+  return r.toNat == 1
+
+/-- Waits until something can be read from `fd` (or it has ended). -/
+def waitRead (fd : Nat) : Co Unit := Thread.waitUntil (isOne (C.ready (UInt64.ofNat fd)))
+
+/-- Waits until the clock shows `t`. -/
+def waitTime (t : Nat) : Co Unit := Thread.waitUntil (isOne (C.timer (UInt64.ofNat t)))
+
+/-- Waits for either; whether something can be read. -/
+def waitReadUntil (fd t : Nat) : Co Bool := do
+  Thread.waitUntil (do
+    if (← isOne (C.ready (UInt64.ofNat fd))) then return true
+    isOne (C.timer (UInt64.ofNat t)))
+  Thread.io (isOne (C.ready (UInt64.ofNat fd)))
+
+/-- `Thread.runServer`, but when every fiber waits it sleeps until one of the
+things they wait for can happen. Ends when the user stops the program. -/
+partial def loop (queue : List Thread.Fiber) (stalled : Nat) : IO Unit := do
+  match queue with
+  | [] => pure ()
+  | f :: rest =>
+    match f with
+    | .done => loop rest 0
+    | .step k => do
+      let next ← Thread.asIO k
+      loop (rest ++ [next]) 0
+    | .fork child k => do
+      let next ← Thread.asIO k
+      loop (rest ++ [Thread.Fiber.ofIO (Thread.asIO child), next]) 0
+    | .wait ready k => do
+      let ok ← Thread.asIOBool ready
+      if ok then
+        let next ← Thread.asIO k
+        loop (rest ++ [next]) 0
+      else if stalled ≥ rest.length then
+        if (← isOne C.idle) then pure () else loop (rest ++ [f]) 0
+      else
+        loop (rest ++ [f]) (stalled + 1)
+
+def run (main : Co Unit) : IO Unit unfolding Thread.Co := do
+  let first ← main Thread.finish
+  loop [first] 0
+
+/-! ### Reading and writing descriptors -/
+
+inductive Got where
+  | text (s : String)
+  | wait
+  | eof
+
+/-- What has arrived on `fd`. -/
+def read (fd : Nat) : IO Got := do
+  let s ← C.read (UInt64.ofNat fd)
+  let g ← C.got
+  return match g.toNat with
+    | 0 => if s.isEmpty then Got.eof else Got.text s
+    | 1 => Got.wait
+    | _ => Got.text s
+
+def write (fd : Nat) (s : String) : IO Bool := isOne (C.write (UInt64.ofNat fd) s)
+def close (fd : Nat) : IO Unit := C.close (UInt64.ofNat fd)
+
+/-! ### Child processes -/
+
+structure Proc where
+  h : Nat
+
+instance : Inhabited Proc := ⟨⟨0⟩⟩
+
+/-- Starts a program. With `talk` it gets a pipe as standard input and
+another, descriptor 3, to answer on. -/
+def spawn (argv env : List String) (cwd : String) (talk : Bool) : IO (Except String Proc) := do
+  let sep := "\x01"
+  let r ← C.spawn (sep.intercalate argv) (sep.intercalate env) cwd (UInt64.ofNat (if talk then 1 else 0))
+  match ← handle r with
+  | .ok h => return Except.ok (Proc.mk h)
+  | .error e =>
+    let name := argv.getD 0 ""
+    return Except.error (if e == "ENOENT" then s!"找不到 {name}：請先安裝，並確定終端機裡打得到這個指令\n"
+      else s!"{name}：{e}\n")
+
+def Proc.fd (p : Proc) (k : Nat) : IO Nat := do
+  let r ← C.procFd (UInt64.ofNat p.h) (UInt64.ofNat k)
+  return r.toNat
+
+/-- The exit status, once it has ended. -/
+def Proc.status? (p : Proc) : IO (Option Nat) := do
+  let r ← C.procStatus (UInt64.ofNat p.h)
+  return if r.toNat == 0 then none else some (r.toNat - 1)
+
+def Proc.interrupt (p : Proc) : IO Unit := C.procSignal (UInt64.ofNat p.h) (UInt64.ofNat 2)
+def Proc.kill (p : Proc) : IO Unit := C.procSignal (UInt64.ofNat p.h) (UInt64.ofNat 9)
+def Proc.free (p : Proc) : IO Unit := C.procFree (UInt64.ofNat p.h)
+
+end Sys

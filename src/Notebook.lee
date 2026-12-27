@@ -1,0 +1,325 @@
+/-!
+Notebooks: cells, and the `.ipynb` format (nbformat 4) read and written.
+
+What leebook does not know (metadata, attachments, the outputs of a cell that
+has not been run again) is kept as it was read and written back.
+-/
+
+import Std.Json
+
+/-- Between this and `htmlEnd`, what a cell prints is shown as HTML. -/
+def htmlStart : String := "<!--leebook-html:start-->"
+def htmlEnd : String := "<!--leebook-html:end-->"
+
+/-- Whether two texts are the same (`==` on the characters). -/
+def String.isOneOf (s : String) (xs : List String) : Bool := xs.any (fun x => x == s)
+
+/-- `s` cut at the first `sep`. -/
+def String.cut (s sep : String) : Option (String × String) :=
+  (s.indexOf? sep).map (fun i => (s.take i, s.drop (i + sep.length)))
+
+/-- The rest of `s` after the prefix `p`. -/
+def String.after? (s p : String) : Option String := if s.startsWith p then some (s.drop p.length) else none
+
+/-- The languages that can run, in the order of the menu. -/
+def languages : List String := ["lean", "python", "rust", "javascript", "lee"]
+
+structure Cell where
+  id : Nat
+  /-- `code`, `markdown` or `raw`. -/
+  kind : String
+  lang : String
+  source : String
+  out : String
+  err : String
+  /-- Whether the last run succeeded. -/
+  ok : Bool
+  /-- The outputs as the file had them, until the cell is run or cleared. -/
+  saved : Option (List Json)
+  count : Option Nat
+  ms : Option Nat
+  /-- Running, or waiting for its turn. -/
+  busy : Bool
+  meta : Json
+  /-- nbformat 4.5's cell id. -/
+  key : String
+  /-- Fields that leebook does not use, such as `attachments`. -/
+  extra : List (String × Json)
+
+instance : Inhabited Cell := ⟨⟨0, "code", "", "", "", "", true, none, none, none, false, .obj [], "", []⟩⟩
+
+structure Notebook where
+  lang : String
+  cells : List Cell
+  nextId : Nat
+  /-- The last `In [n]`. -/
+  count : Nat
+  meta : Json
+  minor : Nat
+
+instance : Inhabited Notebook := ⟨⟨"python", [], 1, 0, .obj [], 5⟩⟩
+
+def Cell.new (id : Nat) (kind lang source : String) : Cell :=
+  { (default : Cell) with id := id, kind := kind, lang := lang, source := source }
+
+def Cell.isCode (c : Cell) : Bool := c.kind == "code"
+
+/-! ### What a cell printed, in pieces -/
+
+inductive Piece where
+  | text (s : String)
+  | html (s : String)
+
+/-- A bare `<svg …>…</svg>` counts as HTML. -/
+partial def svgPieces (s : String) : List Piece :=
+  match s.cut "<svg" with
+  | none => [.text s]
+  | some (a, r) => match r.cut "</svg>" with
+    | none => [.text s]
+    | some (b, rest) => .text a :: .html ("<svg" ++ b ++ "</svg>") :: svgPieces rest
+
+partial def markedPieces (s : String) : List Piece :=
+  match s.cut htmlStart with
+  | none => svgPieces s
+  | some (a, r) => match r.cut htmlEnd with
+    | none => svgPieces a ++ [.html r]
+    | some (b, rest) => svgPieces a ++ (.html b :: markedPieces rest)
+
+def Piece.isBlank : Piece → Bool
+  | .text s => s.trim.isEmpty
+  | .html _ => false
+
+/-- rubook's markers count too, so its notebooks run unchanged. -/
+def pieces (s : String) : List Piece :=
+  let s := if String.isInfixOf "rubook-html" s then s.replace "<!--rubook-html:" "<!--leebook-html:" else s
+  let ps := markedPieces s
+  if ps.any (fun p => match p with | .html _ => true | .text _ => false) then ps.filter (fun p => !p.isBlank)
+  else ps.filter (fun p => match p with | .html _ => true | .text t => !t.isEmpty)
+
+/-! ### Reading -/
+
+/-- A text field: a string or a list of them. -/
+def Json.text (j : Option Json) : String :=
+  match j with
+  | some (.str s) => s
+  | some (.arr xs) => String.join (xs.filterMap Json.getStr?)
+  | _ => ""
+
+def Json.at? (j : Json) (path : List String) : Option Json :=
+  path.foldl (fun j k => j.bind (fun j => Json.get? j k)) (some j)
+
+def ansiGo : List Char → Bool → List Char → List Char
+  | [], _, acc => acc.reverse
+  | c :: cs, true, acc => ansiGo cs (!(c.isAlpha)) acc
+  | c :: cs, false, acc => if c.toNat == 27 then ansiGo cs true acc else ansiGo cs false (c :: acc)
+
+/-- Without terminal colours. -/
+def stripAnsi (s : String) : String := String.mk (ansiGo s.data false [])
+
+def htmlPiece (s : String) : String := htmlStart ++ s ++ htmlEnd
+
+/-- An output's `data` in the form that shows best. -/
+def dataText (d : Json) : String :=
+  let get := fun k => Json.text (d.get? k)
+  let img := fun k => htmlPiece s!"<img src=\"data:{k};base64,{(get k).replace "\n" ""}\">"
+  if (d.get? "text/html").isSome then htmlPiece (get "text/html")
+  else if (d.get? "image/svg+xml").isSome then htmlPiece (get "image/svg+xml")
+  else if (d.get? "image/png").isSome then img "image/png"
+  else if (d.get? "image/jpeg").isSome then img "image/jpeg"
+  else
+    let t := get "text/plain"
+    if t.isEmpty || t.endsWith "\n" then t else t ++ "\n"
+
+/-- What saved outputs show: standard output and errors. -/
+def outputsText (os : List Json) : String × String :=
+  let one := fun (o : Json) =>
+    let type := Json.text (o.get? "output_type")
+    if type == "error" then
+      ("", stripAnsi ("\n".intercalate ((((o.get? "traceback").bind Json.getArr?).getD []).filterMap Json.getStr?)) ++ "\n")
+    else if type == "stream" then
+      let t := stripAnsi (Json.text (o.get? "text"))
+      if Json.text (o.get? "name") == "stderr" then ("", t) else (t, "")
+    else match o.get? "data" with
+      | some d => (dataText d, "")
+      | none => ("", "")
+  let rs := os.map one
+  (String.join (rs.map (·.1)), String.join (rs.map (·.2)))
+
+def langName (s : String) : String :=
+  let l := s.toLower
+  if l.isOneOf ["python3", "ipython", "python2"] then "python"
+  else if l.isOneOf ["js", "node", "nodejs", "ecmascript"] then "javascript"
+  else if l == "lean4" then "lean"
+  else l
+
+/-- The field that says a cell's language, in rubook's notebooks or ours. -/
+def langKey (meta : Json) : String := if (meta.get? "rubook_lang").isSome then "rubook_lang" else "leebook_lang"
+
+/-- The language of a `%%python` first line, if it is one we run. -/
+def magic? (source : String) : Option String :=
+  let first := (source.lines.getD 0 "").trim
+  (first.after? "%%").bind (fun m =>
+    let l := langName m.trim
+    if l.isOneOf languages then some l else none)
+
+def Cell.ofJson (lang : String) (id : Nat) (j : Json) : Cell :=
+  let meta := (j.get? "metadata").getD (.obj [])
+  let kind := Json.text (j.get? "cell_type")
+  let known := ["cell_type", "metadata", "source", "outputs", "execution_count", "id"]
+  let saved := ((j.get? "outputs").bind Json.getArr?).getD []
+  let (out, err) := outputsText saved
+  { id := id
+    kind := if kind.isEmpty then "code" else kind
+    lang := match meta.get? (langKey meta) with
+      | some (.str l) => langName l
+      | _ => lang
+    source := (Json.text (j.get? "source")).replace "\r\n" "\n"
+    out := out
+    err := err
+    ok := err.isEmpty
+    saved := some saved
+    count := (j.get? "execution_count").bind Json.getNat?
+    ms := none
+    busy := false
+    meta := meta
+    key := Json.text (j.get? "id")
+    extra := ((Json.getObj? j).getD []).filter (fun p => !(p.1.isOneOf known)) }
+
+def Notebook.ofJson (j : Json) : Except String Notebook :=
+  match (j.get? "cells").bind Json.getArr? with
+  | none => .error "這不是 nbformat 4 的筆記本（沒有 cells）"
+  | some cs =>
+    let meta := (j.get? "metadata").getD (.obj [])
+    let named := [["kernelspec", "language"], ["language_info", "name"], ["kernelspec", "name"]].filterMap
+      (fun p => (Json.at? meta p).bind Json.getStr?)
+    let lang := langName (named.getD 0 "python")
+    let cells := cs.mapIdx (fun i c => Cell.ofJson lang (i + 1) c)
+    .ok ⟨lang, cells, cs.length + 1, 0, meta, ((j.get? "nbformat_minor").bind Json.getNat?).getD 5⟩
+
+def Notebook.parse (text : String) : Except String Notebook :=
+  match Json.parse text with
+  | .error e => .error s!"ipynb 解析失敗：{e}"
+  | .ok j => Notebook.ofJson j
+
+/-! ### Writing -/
+
+def splitLinesGo : List Char → List Char → List Json → List Json
+  | [], [], acc => acc.reverse
+  | [], line, acc => (Json.str (String.mk line.reverse) :: acc).reverse
+  | c :: cs, line, acc =>
+    if c == '\n' then splitLinesGo cs [] (Json.str (String.mk (c :: line).reverse) :: acc)
+    else splitLinesGo cs (c :: line) acc
+
+/-- Text as nbformat likes it: a list of lines that keep their `\n`. -/
+def textJson (s : String) : Json := .arr (splitLinesGo s.data [] [])
+
+def stream (name s : String) : Json :=
+  .obj [("name", .str name), ("output_type", .str "stream"), ("text", textJson s)]
+
+def pieceJson : Piece → Json
+  | .text s => stream "stdout" s
+  | .html s => .obj [("data", .obj [("text/html", textJson s)]), ("metadata", .obj []), ("output_type", .str "display_data")]
+
+def Cell.outputs (c : Cell) : List Json :=
+  match c.saved with
+  | some os => os
+  | none => (pieces c.out).map pieceJson ++ (if c.err.isEmpty then [] else [stream "stderr" c.err])
+
+def natJson : Option Nat → Json
+  | some n => .num (JsonNumber.ofNat n)
+  | none => .null
+
+def Cell.toJson (nb : Notebook) (c : Cell) : Json :=
+  let k := langKey c.meta
+  let meta := if c.isCode && ((c.meta.get? k).isSome || c.lang != nb.lang) then c.meta.setObjVal k (.str c.lang) else c.meta
+  let source := [("metadata", meta), ("source", textJson c.source)]
+  let key := if c.key.isEmpty then s!"leebook-{c.id}" else c.key
+  let id := if nb.minor ≥ 5 then [("id", Json.str key)] else []
+  .obj (("cell_type", .str c.kind) :: c.extra ++
+    (if c.isCode then [("execution_count", natJson c.count)] else []) ++ id ++
+    (if c.isCode then [("metadata", meta), ("outputs", .arr c.outputs), ("source", textJson c.source)] else source))
+
+/-- The metadata of a new notebook, so that Jupyter picks the right kernel. -/
+def newMeta (lang : String) : Json :=
+  let (name, shown) := if lang == "python" then ("python3", "Python 3") else (lang, lang)
+  .obj [("kernelspec", .obj [("display_name", .str shown), ("language", .str lang), ("name", .str name)]),
+    ("language_info", .obj [("name", .str lang)])]
+
+def Notebook.toJson (nb : Notebook) : Json :=
+  .obj [("cells", .arr (nb.cells.map (Cell.toJson nb))), ("metadata", nb.meta),
+    ("nbformat", .num (JsonNumber.ofNat 4)), ("nbformat_minor", .num (JsonNumber.ofNat nb.minor))]
+
+/-- The file, laid out as Jupyter does. -/
+def Notebook.render (nb : Notebook) : String := Json.prettyAt 1 0 nb.toJson ++ "\n"
+
+/-! ### Editing -/
+
+namespace Notebook
+
+def cell? (nb : Notebook) (id : Nat) : Option Cell := nb.cells.find? (fun c => c.id == id)
+
+def update (nb : Notebook) (id : Nat) (f : Cell → Cell) : Notebook :=
+  { nb with cells := nb.cells.map (fun c => if c.id == id then f c else c) }
+
+/-- A key for a new cell that no other one has. -/
+def freshKey (nb : Notebook) : String :=
+  let taken := fun (k : String) => nb.cells.any (fun c => c.key == k)
+  let ks := (List.range (nb.cells.length + 1)).map (fun i => s!"leebook-{nb.nextId + i}")
+  (ks.find? (fun k => !(taken k))).getD "leebook"
+
+/-- Adds a cell after `id`, or at the end; the notebook and the new id. -/
+def insertAfter (nb : Notebook) (id : Nat) (kind source : String) : Notebook × Nat :=
+  let codes := nb.cells.filter Cell.isCode
+  let near := match nb.cell? id with
+    | some c => if c.isCode then some c else codes.getLast?
+    | none => codes.getLast?
+  let lang := (near.map (·.lang)).getD nb.lang
+  let new := { Cell.new nb.nextId kind lang source with key := nb.freshKey }
+  let cells := match nb.cells.findIdx? (fun c => c.id == id) with
+    | some i => nb.cells.take (i + 1) ++ [new] ++ nb.cells.drop (i + 1)
+    | none => nb.cells ++ [new]
+  ({ nb with cells := cells, nextId := nb.nextId + 1 }, new.id)
+
+def remove (nb : Notebook) (id : Nat) : Notebook := { nb with cells := nb.cells.filter (fun c => c.id != id) }
+
+/-- Swaps the cells at `i` and `i + 1`. -/
+def swapAt : Nat → List Cell → List Cell
+  | 0, a :: b :: rest => b :: a :: rest
+  | n + 1, a :: rest => a :: swapAt n rest
+  | _, cs => cs
+
+def move (nb : Notebook) (id : Nat) (up : Bool) : Notebook :=
+  match nb.cells.findIdx? (fun c => c.id == id) with
+  | none => nb
+  | some i =>
+    if up && i == 0 then nb
+    else { nb with cells := swapAt (if up then i - 1 else i) nb.cells }
+
+/-- The notebook a new file starts with. -/
+def demo (lang : String) : Notebook :=
+  let (title, code) := match lang with
+    | "python" => ("Python", "#@ 定義平方函數\ndef square(x):\n    return x * x\n\n#@ 印出結果\nprint(square(7))")
+    | "javascript" => ("JavaScript", "//@ 定義平方函數\nconst square = x => x * x;\n//@ 印出結果\nconsole.log(square(7));")
+    | "rust" => ("Rust", "//@ 定義平方函數\nfn square(x: i64) -> i64 { x * x }\n//@ 印出結果\nprintln!(\"{}\", square(7));")
+    | "lean" => ("Lean", "--@ 定義平方函數\ndef square (x : Nat) : Nat := x * x\n\n--@ 計算結果\n#eval square 7")
+    | _ => ("Lee", "--@ 定義平方函數\ndef square (x : Nat) : Nat := x * x\n\n--@ 計算結果\n#eval square 7")
+  let cell := fun (i : Nat) (kind src : String) => { Cell.new i kind lang src with key := s!"leebook-{i}" }
+  ⟨lang, [cell 1 "markdown" s!"# leebook {title} 範例\n\n點程式碼區塊看整段解說，▶ 執行。", cell 2 "code" code], 3, 0, newMeta lang, 5⟩
+
+/-- Template pages: a language, or `live` for the canvas demonstration. -/
+def template (name : String) : Notebook :=
+  if name == "live" then
+    let nb := demo "python"
+    let canvas := "#@ 放 canvas 並訂閱畫面\nprint('''" ++ htmlStart ++
+      "<canvas id=\"cv\" width=\"480\" height=\"300\" style=\"border:1px solid #ccc\"></canvas>\n" ++
+      "<script>leebookLive('cv', (ctx, d, cv) => { ctx.clearRect(0,0,cv.width,cv.height); ctx.beginPath(); " ++
+      "ctx.arc(d.x, d.y, 18, 0, 7); ctx.fillStyle = d.c; ctx.fill(); });</script>" ++ htmlEnd ++ "''')"
+    let ball := "#@ 每 30ms 推一格畫面\nimport math, time\nfor i in range(200):\n" ++
+      "    leebook_live({'x': 240 + 200*math.sin(i/10), 'y': 150 + 110*math.cos(i/7), 'c': '#e74c3c'})\n" ++
+      "    time.sleep(0.03)\nprint('done')"
+    let nb := nb.update 1 (fun c => { c with source := "# live canvas\n\n先執行第一格放 canvas，第二格用 `leebook_live` 推畫面。" })
+    let nb := nb.update 2 (fun c => { c with source := canvas })
+    (nb.insertAfter 2 "code" ball).1
+  else demo (if name.isOneOf languages then name else "python")
+
+end Notebook

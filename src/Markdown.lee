@@ -1,0 +1,330 @@
+/-!
+Markdown to HTML: headings, paragraphs, lists, tables, quotes, code blocks,
+Mermaid, links, pictures and emphasis. Raw HTML is shown as text. TeX between
+`$`, `$$`, `\(` or `\[` passes through untouched for KaTeX in the browser.
+-/
+
+import Notebook
+
+namespace Html
+
+def escChar (c : Char) : String :=
+  if c == '&' then "&amp;" else if c == '<' then "&lt;" else if c == '>' then "&gt;"
+  else if c == '"' then "&quot;" else if c == '\'' then "&#39;" else String.singleton c
+
+/-- Text for HTML, also inside a quoted attribute. -/
+def esc (s : String) : String :=
+  if s.any (fun c => c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') then String.join (s.data.map escChar) else s
+
+end Html
+
+namespace Markdown
+
+open Html
+
+/-! ### Inside a line -/
+
+/-- The characters before the first `stop`, and those after it. -/
+def splitAtList (stop : List Char) : List Char → List Char → Option (List Char × List Char)
+  | [], _ => none
+  | c :: cs, acc =>
+    if List.isPrefixOf stop (c :: cs) then some (acc.reverse, (c :: cs).drop stop.length)
+    else splitAtList stop cs (c :: acc)
+
+def until? (stop : String) (cs : List Char) : Option (List Char × List Char) := splitAtList stop.data cs []
+
+/-- The rest after `p`, if `cs` starts with it. -/
+def eat? (p : String) (cs : List Char) : Option (List Char) :=
+  if List.isPrefixOf p.data cs then some (cs.drop p.length) else none
+
+/-- Text up to the `]` that matches, and the rest. -/
+def bracketed : List Char → Nat → List Char → Option (List Char × List Char)
+  | [], _, _ => none
+  | c :: cs, depth, acc =>
+    if c == ']' then
+      match depth with
+      | 0 => some (acc.reverse, cs)
+      | d + 1 => bracketed cs d (c :: acc)
+    else bracketed cs (if c == '[' then depth + 1 else depth) (c :: acc)
+
+/-- Links that open a page or a place in this one; nothing that runs. -/
+def safeUrl (u : String) : Bool :=
+  let l := u.trim.toLower
+  let head := (l.split (fun c => c == '/' || c == '?' || c == '#')).getD 0 ""
+  l.startsWith "http://" || l.startsWith "https://" || l.startsWith "mailto:" || !(head.contains ':')
+
+/-- `(url "title")` after a `]`: the address, and the rest. -/
+def target? (cs : List Char) : Option (String × List Char) := do
+  let rest ← eat? "(" cs
+  let (inside, after) ← until? ")" rest
+  let url := ((String.mk inside).trim.split Char.isWhitespace).getD 0 ""
+  return (url, after)
+
+def isWord (c : Char) : Bool := c.isAlphanum || c.toNat ≥ 128
+
+/-- A closing `m` that follows something other than a space. -/
+partial def closing? (m : String) (cs acc : List Char) : Option (List Char × List Char) := do
+  let (a, b) ← until? m cs
+  let all := acc ++ a
+  if all.isEmpty then (none : Option (List Char × List Char))
+  else if (all.getLastD ' ').isWhitespace then closing? m b (all ++ m.data)
+  else some (all, b)
+
+/-- What an attachment (a picture kept in the notebook) is called with. -/
+abbrev Pictures := String → Option String
+
+def link (pics : Pictures) (picture : Bool) (label url : String) (shown : String) : String :=
+  let url := match url.after? "attachment:" with
+    | some n => (pics n).getD ""
+    | none => if safeUrl url then url else ""
+  if picture then
+    if url.isEmpty then esc label else s!"<img src=\"{esc url}\" alt=\"{esc label}\">"
+  else if url.isEmpty then shown
+  else s!"<a href=\"{esc url}\" target=\"_blank\" rel=\"noopener\">{shown}</a>"
+
+/-- Bold and the like: the marker and its tag, longest first. -/
+def marks : List (String × String) :=
+  [("**", "strong"), ("__", "strong"), ("~~", "del"), ("*", "em"), ("_", "em")]
+
+/-- TeX: how it starts and ends. -/
+def maths : List (String × String) := [("$$", "$$"), ("$", "$"), ("\\(", "\\)"), ("\\[", "\\]")]
+
+/-- `prev`: the character before. `acc`: the HTML so far, last piece first. -/
+partial def inline (pics : Pictures) (prev : Char) (cs : List Char) (acc : List String) : String :=
+  match cs with
+  | [] => String.join acc.reverse
+  | c :: rest =>
+    let plain := fun (_ : Unit) => inline pics c rest (escChar c :: acc)
+    if isWord c && c != 'h' || c == ' ' then plain ()
+    else if c == '`' then
+      let ticks := String.mk (cs.takeWhile (fun x => x == '`'))
+      match until? ticks (cs.drop ticks.length) with
+      | some (a, b) => inline pics '`' b (s!"<code>{esc (String.mk a).trim}</code>" :: acc)
+      | none => inline pics '`' (cs.drop ticks.length) (ticks :: acc)
+    else match (maths.filterMap (fun m => (eat? m.1 cs).bind (fun r => (until? m.2 r).bind (fun p =>
+        -- `$5 and $6` is money: TeX has no space inside its single dollars.
+        if p.1.isEmpty || (m.1 == "$" && ((p.1.headD ' ').isWhitespace || (p.1.getLastD ' ').isWhitespace)) then none
+        else some (m.1 ++ String.mk p.1 ++ m.2, p.2))))).head? with
+    | some (tex, b) => inline pics '$' b (esc tex :: acc)
+    | none =>
+      if c == '\\' then
+        match rest with
+        | d :: more =>
+          if d == '\n' then inline pics d more ("<br>" :: acc)
+          else if d.isAlphanum || d.toNat ≥ 128 then plain ()
+          else inline pics d more (escChar d :: acc)
+        | [] => plain ()
+      else if c == '!' || c == '[' then
+        match (eat? (if c == '!' then "![" else "[") cs).bind (fun r => bracketed r 0 []) with
+        | none => plain ()
+        | some (label, after) => match target? after with
+          | none => plain ()
+          | some (url, more) =>
+            let shown := if c == '!' then "" else inline pics ' ' label []
+            inline pics ')' more (link pics (c == '!') (String.mk label) url shown :: acc)
+      else if c == 'h' || c == '<' then
+        let start := if c == '<' then rest else cs
+        let isUrl := (List.isPrefixOf "http://".data start || List.isPrefixOf "https://".data start) && !(isWord prev)
+        if isUrl then
+          let u := String.mk (start.takeWhile (fun x => !x.isWhitespace && x != '>' && x != '<' && x != ')' && x.toNat < 128))
+          let more := start.drop u.length
+          let more := if c == '<' then (eat? ">" more).getD more else more
+          inline pics '/' more (link pics false u u (esc u) :: acc)
+        else plain ()
+      else match marks.find? (fun m => List.isPrefixOf m.1.data cs) with
+        | none => plain ()
+        | some (m, tag) =>
+          let body := cs.drop m.length
+          let opens := !((body.headD ' ').isWhitespace) && !(c == '_' && isWord prev)
+          match if opens then closing? m body [] else none with
+          | none => inline pics c body (esc m :: acc)
+          | some (a, b) =>
+            if c == '_' && isWord (b.headD ' ') then inline pics c body (esc m :: acc)
+            else inline pics c b (s!"<{tag}>{inline pics c a []}</{tag}>" :: acc)
+
+/-- A paragraph's lines: two spaces at the end break the line. -/
+def paragraph (pics : Pictures) (lines : List String) : String :=
+  let n := lines.length
+  let ls := lines.mapIdx (fun i l =>
+    if i + 1 < n && l.endsWith "  " then l.trim ++ "\\" else l.trim)
+  inline pics ' ' ("\n".intercalate ls).data []
+
+/-! ### Blocks -/
+
+/-- An anchor for a heading: letters, digits and CJK, `-` for the rest. -/
+def slug (h : String) : String :=
+  let cs := h.toLower.data.foldl (fun acc c =>
+    if isWord c then c :: acc else match acc with
+      | '-' :: _ => acc
+      | [] => acc
+      | _ => '-' :: acc) []
+  String.mk (cs.dropWhile (fun c => c == '-')).reverse
+
+def heading? (l : String) : Option (Nat × String) :=
+  let t := l.trim
+  let n := (t.data.takeWhile (fun c => c == '#')).length
+  let rest := t.drop n
+  if n == 0 || n > 6 || !(rest.isEmpty || rest.startsWith " ") then none
+  else some (n, (String.mk ((rest.trim.data.reverse.dropWhile (fun c => c == '#')).reverse)).trim)
+
+def indentOf (l : String) : Nat := (l.data.takeWhile (fun c => c == ' ')).length
+
+def fence? (l : String) : Option String :=
+  let t := l.trim
+  if t.startsWith "```" then some "```" else if t.startsWith "~~~" then some "~~~" else none
+
+def isRule (l : String) : Bool :=
+  let t := l.data.filter (fun c => !c.isWhitespace)
+  t.length ≥ 3 && ['-', '*', '_'].any (fun m => t.all (fun c => c == m))
+
+/-- A list item's marker: whether it is numbered, its number, and where the
+text begins. -/
+def item? (l : String) : Option (Bool × Nat × Nat) :=
+  let i := indentOf l
+  let t := l.drop i
+  let gap := fun (k : Nat) =>
+    let r := t.drop k
+    if r.isEmpty then some (i + k + 1) else if r.startsWith " " then
+      let s := indentOf r
+      some (i + k + (if s > 4 then 1 else s)) else none
+  let digits := t.takeWhile Char.isDigit
+  if isRule l then none
+  else if ["-", "*", "+"].any (fun m => t.startsWith m) then (gap 1).map (fun w => (false, 0, w))
+  else if digits.isEmpty || digits.length > 9 then none
+  else
+    let r := t.drop digits.length
+    if r.startsWith "." || r.startsWith ")" then
+      (gap (digits.length + 1)).map (fun w => (true, digits.toNat?.getD 1, w))
+    else none
+
+def cells (l : String) : List String :=
+  -- A `\|` is not a border.
+  let t := (l.trim.replace "\\|" "\x02")
+  let t := if t.startsWith "|" then t.drop 1 else t
+  let t := if t.endsWith "|" then t.dropRight 1 else t
+  (t.splitOn "|").map (fun c => c.trim.replace "\x02" "|")
+
+def isBorder (l : String) : Bool :=
+  l.contains '-' && l.contains '|' && (cells l).all (fun c =>
+    c.contains '-' && c.all (fun x => x == '-' || x == ':'))
+
+def startsBlock (l : String) : Bool :=
+  (heading? l).isSome || (fence? l).isSome || isRule l || (item? l).isSome || l.trim.startsWith ">" ||
+    l.trim.startsWith "$$" || l.trim.startsWith "\\begin{"
+
+def table (pics : Pictures) (head border : String) (rows : List String) : String :=
+  let align := (cells border).map (fun c =>
+    if c.startsWith ":" && c.endsWith ":" then " style=\"text-align:center\""
+    else if c.endsWith ":" then " style=\"text-align:right\"" else "")
+  let row := fun (tag l : String) =>
+    let cs := cells l
+    "<tr>" ++ String.join (align.mapIdx (fun i a =>
+      s!"<{tag}{a}>{inline pics ' ' (cs.getD i "").data []}</{tag}>")) ++ "</tr>"
+  "<div class=\"nb-table-wrap\"><table class=\"nb-table\">" ++ row "th" head ++
+    String.join (rows.map (row "td")) ++ "</table></div>"
+
+/-- The lines of one list item and the lines after it. `w`: where its text
+begins; `base`: where its marker is. -/
+partial def itemLines (base w : Nat) (ls acc : List String) : List String × List String :=
+  match ls with
+  | [] => (acc.reverse, [])
+  | l :: rest =>
+    if l.trim.isEmpty then
+      match rest.dropWhile (fun x => x.trim.isEmpty) with
+      | [] => (acc.reverse, [])
+      | next :: _ => if indentOf next ≥ w then itemLines base w rest ("" :: acc) else (acc.reverse, ls)
+    else if indentOf l ≥ w then itemLines base w rest (l.drop w :: acc)
+    else if (item? l).isSome || startsBlock l || (acc.headD "").isEmpty then (acc.reverse, ls)
+    else itemLines base w rest (l.trim :: acc)
+
+/-- A tick box in front of an item. -/
+def tickBox (ls : List String) : String × List String :=
+  match ls with
+  | l :: rest =>
+    if l.startsWith "[ ] " then ("<input type=\"checkbox\" disabled> ", l.drop 4 :: rest)
+    else if l.startsWith "[x] " || l.startsWith "[X] " then ("<input type=\"checkbox\" checked disabled> ", l.drop 4 :: rest)
+    else ("", ls)
+  | [] => ("", ls)
+
+/-- The items of a list from `ls`, whether blank lines part them, and the rest. -/
+partial def listItems (base : Nat) (numbered : Bool) (ls : List String) (acc : List (List String)) (loose : Bool) :
+    List (List String) × Bool × List String :=
+  match ls.dropWhile (fun x => x.trim.isEmpty) with
+  | [] => (acc.reverse, loose, [])
+  | l :: rest => match item? l with
+    | none => (acc.reverse, loose, ls)
+    | some (n, _, w) =>
+      if n != numbered || indentOf l < base then (acc.reverse, loose, ls)
+      else
+        let blank := (ls.headD "").trim.isEmpty && !acc.isEmpty
+        let (body, more) := itemLines base w rest [l.drop w]
+        listItems base numbered more (body :: acc) (loose || blank || body.any String.isEmpty)
+
+partial def blocks (pics : Pictures) (tight : Bool) (ls : List String) (acc : List String) : String :=
+  match ls with
+  | [] => String.join acc.reverse
+  | l :: rest =>
+    let t := l.trim
+    if t.isEmpty then blocks pics tight rest acc
+    else match fence? l with
+    | some f =>
+      let isEnd := fun (x : String) => x.trim.startsWith f && x.trim.all (fun c => c == '`' || c == '~')
+      let body := rest.takeWhile (fun x => !(isEnd x))
+      let i := indentOf l
+      let text := esc ("\n".intercalate (body.map (fun x => x.drop (Nat.min i (indentOf x)))))
+      let lang := (t.drop 3).trim
+      let html :=
+        if lang == "mermaid" then s!"<pre class=\"mermaid\">{text}</pre>"
+        else s!"<pre class=\"nb-code\">{text}</pre>"
+      blocks pics tight (rest.drop (body.length + 1)) (html :: acc)
+    | none => match heading? l with
+      | some (n, h) =>
+        blocks pics tight rest (s!"<h{n} id=\"{esc (slug h)}\">{inline pics ' ' h.data []}</h{n}>" :: acc)
+      | none =>
+        if t.startsWith "$$" || t.startsWith "\\begin{" then
+          let env := t.startsWith "\\begin{"
+          let isEnd := fun (x : String) => if env then String.isInfixOf "\\end{" x else x.trim.endsWith "$$"
+          let one := if env then isEnd t else t.length > 3 && t.endsWith "$$"
+          let more := if one then [] else rest.takeWhile (fun x => !(isEnd x)) ++ (rest.dropWhile (fun x => !(isEnd x))).take 1
+          let text := "\n".intercalate (t :: more)
+          blocks pics tight (rest.drop more.length)
+            (s!"<div class=\"math display\">{esc (if env then "$$" ++ text ++ "$$" else text)}</div>" :: acc)
+        else if isRule l then blocks pics tight rest ("<hr>" :: acc)
+        else if t.startsWith ">" then
+          let body := ls.takeWhile (fun x => x.trim.startsWith ">")
+          let inner := body.map (fun x =>
+            let r := x.trim.drop 1
+            if r.startsWith " " then r.drop 1 else r)
+          blocks pics tight (ls.drop body.length) (s!"<blockquote>{blocks pics false inner []}</blockquote>" :: acc)
+        else match item? l with
+          | some (numbered, first, _) =>
+            let (items, loose, more) := listItems (indentOf l) numbered ls [] false
+            let shown := items.map (fun it =>
+              let (box, it) := tickBox it
+              s!"<li>{box}{blocks pics (!loose) it []}</li>")
+            let tag := if numbered then "ol" else "ul"
+            let start := if numbered && first != 1 then s!" start=\"{first}\"" else ""
+            blocks pics tight more (s!"<{tag}{start}>{String.join shown}</{tag}>" :: acc)
+          | none =>
+            if t.contains '|' && isBorder (rest.headD "") then
+              let rows := (rest.drop 1).takeWhile (fun x => x.contains '|')
+              blocks pics tight (rest.drop (1 + rows.length)) (table pics l (rest.headD "") rows :: acc)
+            else
+              let more := rest.takeWhile (fun x => !x.trim.isEmpty && !(startsBlock x))
+              let text := paragraph pics (l :: more)
+              blocks pics tight (rest.drop more.length) ((if tight then text else s!"<p>{text}</p>") :: acc)
+
+/-- The HTML of a Markdown cell. -/
+def render (pics : Pictures) (src : String) : String := blocks pics false (src.replace "\t" "    ").lines []
+
+/-- The headings, for a table of contents. -/
+partial def headings (ls : List String) : List (Nat × String) :=
+  match ls with
+  | [] => []
+  | l :: rest => match fence? l with
+    | some f => headings ((rest.dropWhile (fun x => !(x.trim.startsWith f))).drop 1)
+    | none => match heading? l with
+      | some h => h :: headings rest
+      | none => headings rest
+
+end Markdown

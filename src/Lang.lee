@@ -1,0 +1,154 @@
+/-!
+How cells become programs: Rust and Lee run all cells of the language up to
+the current one as one file, Lean compiles each cell once as a module that
+imports the one before. Messages of the compilers are given back in the
+cell's own line numbers.
+-/
+
+import Notebook
+import Std.Sha1
+import Std.Hex
+import Std.Utf8
+
+namespace Lang
+
+/-- A cell's program, the same number of lines as its text. -/
+def body (c : Cell) : String :=
+  if (magic? c.source).isSome then
+    "\n".intercalate ("" :: (c.source.splitOn "\n").drop 1)
+  else c.source
+
+/-- A cell that says it is only for reading. -/
+def noexec (c : Cell) : Bool :=
+  let l := ((body c).lines.find? (fun l => !l.trim.isEmpty)).getD ""
+  let l := (l.replace " " "").toLower
+  ["--", "//", "#"].any (fun m => l == m ++ "leebook:noexec" || l == m ++ "rubook:noexec")
+
+/-- The cells of `lang` that run up to `id`, which is the last. -/
+def upTo (cells : List Cell) (lang : String) (id : Nat) : List Cell :=
+  let before := (cells.takeWhile (fun c => c.id != id)).filter (fun c => c.isCode && c.lang == lang && !(noexec c))
+  before ++ (cells.filter (fun c => c.id == id)).take 1
+
+/-! ### Where a line of the file came from -/
+
+/-- A cell's lines in the file: the line before its first, and how many. -/
+structure Place where
+  /-- Which cell of its language, from 1. -/
+  nth : Nat
+  start : Nat
+  size : Nat
+  current : Bool
+
+instance : Inhabited Place := ⟨⟨0, 0, 0, true⟩⟩
+
+def lineCount (s : String) : Nat := (s.splitOn "\n").length
+
+def find? (ps : List Place) (line : Nat) : Option Place :=
+  ps.find? (fun p => p.start < line && line ≤ p.start + p.size)
+
+/-- Rewrites one line of a compiler's message about `file`: `file:12:5`
+becomes `cell:3:5`, and so do the line numbers in the margin (`12 | …`).
+`shift`: how far the lines are off since the last place named. -/
+def relocate (file : String) (ps : List Place) (shift : IO.Ref Nat) (l : String) : IO String := do
+  match l.cut (file ++ ":") with
+  | some (a, r) =>
+    let digits := r.takeWhile Char.isDigit
+    let n := digits.toNat?.getD 0
+    match find? ps n with
+    | none => return a ++ "cell:" ++ r
+    | some p =>
+      shift.set p.start
+      let name := if p.current then "cell" else s!"前面第 {p.nth} 個 cell"
+      return a ++ name ++ ":" ++ toString (n - p.start) ++ r.drop digits.length
+  | none =>
+    let t := l.trimLeft
+    let digits := t.takeWhile Char.isDigit
+    let s ← shift.get
+    if s == 0 || digits.isEmpty || !((t.drop digits.length).trimLeft.startsWith "|") then return l
+    let n := digits.toNat?.getD 0
+    let pad := l.length - t.length + digits.length
+    return if n ≤ s then l else String.leftpad pad ' ' (toString (n - s)) ++ t.drop digits.length
+
+/-! ### Rust -/
+
+/-- Printed right before the current cell runs: what comes earlier is the
+output of the cells before it. -/
+def mark : String := "\x02leebook\x02"
+
+def hasMain (lang src : String) : Bool :=
+  let starts := if lang == "rust" then ["fn main(", "pub fn main("] else ["def main ", "def main:", "partial def main ", "unsafe def main "]
+  src.lines.any (fun l => starts.any (fun s => l.startsWith s))
+
+/-- Every cell is a block inside the block of the cell before, all in `main`:
+a cell sees what came before and may define it anew. -/
+def rust (cells : List Cell) : String × List Place :=
+  let n := cells.length
+  let step (acc : List String × List Place × Nat) (ic : Nat × Cell) : List String × List Place × Nat :=
+    let (out, places, line) := acc
+    let (i, c) := ic
+    let last := i + 1 == n
+    let src := body c
+    let open' := "{" ++ (if last then s!" println!(\"{mark}\"); eprintln!(\"{mark}\");" else "") ++ "\n"
+    let run := if hasMain "rust" src then "\n; std::process::Termination::report(main());\n" else "\n;\n"
+    let k := lineCount src
+    ((open' ++ src ++ run) :: out, ⟨i + 1, line + 1, k, last⟩ :: places, line + 1 + k + 1)
+  let head := "#![allow(warnings)]\nfn main()\n"
+  let (out, places, _) := cells.enum.foldl step ([], [], 2)
+  (head ++ String.join out.reverse ++ String.replicate n '}' ++ "\n", places.reverse)
+
+/-! ### Lee -/
+
+/-- All cells one after another; those in `skip` as blank lines. -/
+def lee (cells : List Cell) (skip : List Nat) : String × List Place :=
+  let n := cells.length
+  let step (acc : List String × List Place × Nat) (ic : Nat × Cell) : List String × List Place × Nat :=
+    let (out, places, line) := acc
+    let (i, c) := ic
+    let src := body c
+    let k := lineCount src
+    let shown := if skip.contains (i + 1) then String.replicate (k - 1) '\n' else src
+    ((shown ++ "\n\n") :: out, ⟨i + 1, line, k, i + 1 == n⟩ :: places, line + k + 1)
+  let (out, places, _) := cells.enum.foldl step ([], [], 0)
+  (String.join out.reverse, places.reverse)
+
+/-- The earlier cell that a message of the compiler is about, if it is not
+the current one. -/
+def blamed (file : String) (ps : List Place) (err : String) : Option Nat := do
+  let (_, r) ← err.cut (file ++ ":")
+  let p ← find? ps ((r.takeWhile Char.isDigit).toNat?.getD 0)
+  if p.current then none else some p.nth
+
+/-! ### Lean -/
+
+/-- A cell as a Lean module: its name (a hash of all it depends on), text,
+and what the next one takes over. -/
+structure Module where
+  name : String
+  src : String
+  place : Place
+  hasMain : Bool
+  /-- `open`, `variable`, … lines, which do not pass through an import. -/
+  carry : List String
+  imports : List String
+
+instance : Inhabited Module := ⟨⟨"", "", default, false, [], []⟩⟩
+
+def carried (src : String) : List String :=
+  let ls := src.lines
+  if ls.any (fun l => l.startsWith "namespace " || l.startsWith "section") then []
+  else ls.filter (fun l =>
+    ["open ", "set_option ", "universe ", "variable "].any (fun k => l.startsWith k) && !(l.trim.endsWith " in"))
+
+/-- The module of cell `c` after `prev` (whose name is empty for none). -/
+def lean (prev : Module) (nth : Nat) (current : Bool) (c : Cell) : Module :=
+  let ls := (body c).splitOn "\n"
+  let isImport := fun (l : String) => l.startsWith "import "
+  let imports := ls.filter isImport
+  let text := "\n".intercalate (ls.map (fun l => if isImport l then "" else l))
+  let head := (if prev.name.isEmpty then [] else [s!"import {prev.name}"]) ++ imports ++ prev.carry
+  let src := "\n".intercalate (head ++ [text]) ++ "\n"
+  let hash := (Hex.encode (Sha1.hash (Utf8.encode src))).take 20
+  ⟨"LB" ++ hash, src, ⟨nth, head.length, ls.length, current⟩, hasMain "lean" text,
+    prev.carry ++ carried text, prev.imports ++ imports.map (fun l => (l.drop 7).trim)⟩
+
+end Lang
