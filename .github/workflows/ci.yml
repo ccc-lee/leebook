@@ -38,3 +38,23 @@ jobs:
           /tmp/venv/bin/pip install -q playwright
           /tmp/venv/bin/playwright install --with-deps chromium
           /tmp/venv/bin/python tests/browser.py
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build --detach
+      - name: Every example but Lean's runs in the container
+        run: |
+          for i in $(seq 20); do curl -sf localhost:8766/health && break; sleep 1; done
+          for n in python javascript rust lee; do
+            book=$(curl -sf -o /dev/null -w '%{redirect_url}' "localhost:8766/open?path=/srv/notebooks/$n.ipynb" | sed 's|.*/b/||')
+            curl -sf -d 'action=runall&wait=1' "localhost:8766/api/action?b=$book" > "$n.json"
+            python3 - "$n" <<'PY'
+          import json, re, sys
+          page = json.load(open(sys.argv[1] + '.json'))['main']
+          print(sys.argv[1], re.findall(r'\d+ms .', page))
+          sys.exit('✗' in page or '✓' not in page)
+          PY
+          done
+          docker compose stop -t 5
