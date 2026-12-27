@@ -1,6 +1,8 @@
 # leebook 對 Lee 的需求
 
-用 Lee 2.19.0 寫 leebook 時遇到的限制與做法。都有辦法繞開，沒有發現需要修 Lee 才能繼續的錯誤，所以 leebook 用釋出的 Lee 就能編譯。
+用 Lee 2.19.0 寫 leebook 時遇到的限制與做法。都有辦法繞開，leebook 用釋出的 Lee（2.18 以上）就能編譯。
+
+發現一個錯誤，已送 [ccc-lee/lee#3](https://github.com/ccc-lee/lee/pull/3)：macOS 的檔名不分大小寫，`import Markdown` 會找到 `markdown.lee`。leebook 的測試檔換了名字，不必等它合併。
 
 | 需要什麼 | 現在怎麼做 |
 |---|---|
