@@ -58,12 +58,3 @@ jobs:
           PY
           done
           docker compose stop -t 5
-  lee-on-macos:
-    runs-on: macos-latest
-    steps:
-      - run: |
-          git clone -q https://github.com/ccc-lee/lee && cd lee
-          git checkout -q claude/leebook-ynfjo3 -- crates/lee/tests/project.rs || git checkout -q origin/claude/leebook-ynfjo3 -- crates/lee/tests/project.rs
-          echo "== main"; cargo test -p lee --test project module_names 2>&1 | tail -25 || true
-          git checkout -q origin/claude/leebook-ynfjo3 -- crates
-          echo "== with the change"; cargo test -p lee --test project 2>&1 | tail -30
