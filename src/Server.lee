@@ -82,7 +82,7 @@ def goTo (url : String) : Response := ⟨"303 See Other", [("Location", url)], "
 def send (fd : Nat) (r : Response) : IO Unit := do
   let n ← C.bytes r.body
   let hs := r.headers ++ [("Content-Length", toString n.toNat), ("Connection", "close"), ("Cache-Control", "no-store"),
-    ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "no-referrer")]
+    ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "same-origin")]
   let head := s!"HTTP/1.1 {r.status}\r\n" ++ String.join (hs.map (fun h => s!"{h.1}: {h.2}\r\n")) ++ "\r\n"
   let _ ← Sys.write fd (head ++ r.body)
   pure ()

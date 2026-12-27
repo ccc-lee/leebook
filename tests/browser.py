@@ -96,6 +96,27 @@ class Page(Base):
         expect(p.locator('.cell')).to_have_count(3)
         self.assertEqual(p.input_value('#src-2'), '打字中')
 
+    def test_two_tabs_keep_each_others_text(self):
+        p = self.show(code('a', 'b'))
+        q = self.browser.new_page()
+        q.goto(p.url)
+        p.fill('#src-1', '甲')
+        expect(p.locator('#nb-saved')).to_have_text('已自動儲存', timeout=6000)
+        q.fill('#src-2', '乙')
+        q.select_option('select[name=lang_2]', 'rust')
+        expect(q.locator('#nb-saved')).to_have_text('已自動儲存', timeout=6000)
+        q.close()
+        cells = self.srv.notebook(self.b)['cells']
+        self.assertEqual([c['source'] for c in cells], [['甲'], ['乙']])
+        self.assertEqual(cells[1]['metadata'], {'leebook_lang': 'rust'})
+
+    def test_leaving_right_after_typing(self):
+        p = self.show(code('a'))
+        p.fill('#src-1', '剛打的')
+        p.goto('about:blank')
+        time.sleep(0.5)
+        self.assertEqual(self.srv.cell(self.b, 1)['source'], ['剛打的'])
+
     def test_live_canvas_slider_and_scripts(self):
         with open(os.path.join(ROOT, 'examples', 'live.ipynb'), encoding='utf-8') as f:
             nb = json.load(f)

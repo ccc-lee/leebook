@@ -19,10 +19,24 @@ function say(text, bad) {
   m.className = bad ? 'msg bad' : 'msg';
 }
 
-async function act(action, more) {
-  const data = new URLSearchParams(new FormData(form));
-  data.set('action', action);
-  for (const k in more) data.set(k, more[k]);
+// An action, with what was typed here since the server last heard: only that,
+// so that a second tab does not write its older text over this one's.
+function message(action) {
+  const data = new URLSearchParams({ action, path: form.elements.path.value });
+  for (const t of main.querySelectorAll('textarea')) if (t.value !== t.defaultValue) data.set(t.name, t.value);
+  for (const s of main.querySelectorAll('select')) if (!s.selectedOptions[0].defaultSelected) data.set(s.name, s.value);
+  return data;
+}
+function heard(data) {
+  for (const [k, v] of data) {
+    const el = form.elements[k];
+    if (k.startsWith('src_') && el) el.defaultValue = v;
+    if (k.startsWith('lang_') && el) for (const o of el.options) o.defaultSelected = o.value === v;
+  }
+}
+
+async function act(action) {
+  const data = message(action);
   const sent = new Map([...main.querySelectorAll('textarea')].map(t => [t.id, t.value]));
   let r;
   try {
@@ -34,6 +48,7 @@ async function act(action, more) {
   if (r.status === 410) { say('leebook 重新啟動過，這一頁已經失效。請先複製還沒儲存的內容，再從目錄重新開啟。', true); return null; }
   if (!r.ok) { say(await r.text(), true); return null; }
   const j = await r.json();
+  heard(data);
   if (action === 'save' && j.ok) $('nb-saved').textContent = '';
   if (j.go) { location.href = j.go; return j; }
   if (j.main !== undefined) {
@@ -147,7 +162,7 @@ const on = {
     if (!c || !box) return;
     c.style.opacity = '';
     const lang = c.querySelector('select');
-    if (lang && lang.value !== m.lang) lang.value = m.lang;
+    if (lang && lang.value !== m.lang) { lang.value = m.lang; heard([['lang_' + m.cell, m.lang]]); }
     stopTimers(m.cell);
     box.innerHTML = m.out;
     fillHtml(box);
@@ -248,9 +263,7 @@ async function autosave() {
 // The server keeps the notebook; only what was typed just now may be missing.
 addEventListener('beforeunload', e => {
   if (!unsent) return;
-  const data = new URLSearchParams(new FormData(form));
-  data.set('action', 'autosave');
-  if (!navigator.sendBeacon('/api/action?b=' + book, data)) e.preventDefault();
+  if (!navigator.sendBeacon('/api/action?b=' + book, message('autosave'))) e.preventDefault();
 });
 
 main.addEventListener('input', e => {
