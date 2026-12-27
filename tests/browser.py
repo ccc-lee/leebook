@@ -112,6 +112,7 @@ class Page(Base):
 
     def test_leaving_right_after_typing(self):
         p = self.show(code('a'))
+        p.unroute_all()  # a request that is looked at goes down with its page
         p.fill('#src-1', '剛打的')
         p.goto('about:blank')
         time.sleep(0.5)
