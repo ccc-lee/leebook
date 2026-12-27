@@ -4,7 +4,7 @@
 
 ## 安裝
 
-需要 Lee 2.19 以上與 C 編譯器，Linux 或 macOS。
+需要 Lee 2.18 以上與 C 編譯器，Linux 或 macOS。
 
 ```sh
 cargo install lee

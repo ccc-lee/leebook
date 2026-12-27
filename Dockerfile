@@ -1,6 +1,6 @@
 # leebook 映像：Python、JavaScript、Rust、Lee 都能執行；Lean 要另外裝。
 FROM rust:1-bookworm AS build
-RUN cargo install lee --version 2.19.0 --locked
+RUN cargo install lee --version 2.18.0 --locked
 WORKDIR /src
 COPY lee.toml ./
 COPY native native

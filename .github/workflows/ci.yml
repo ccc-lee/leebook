@@ -19,9 +19,9 @@ jobs:
         id: lee
         with:
           path: ~/.cargo/bin/lee
-          key: lee-2.19.0-${{ runner.os }}-${{ runner.arch }}
+          key: lee-2.18.0-${{ runner.os }}-${{ runner.arch }}
       - if: steps.lee.outputs.cache-hit != 'true'
-        run: cargo install lee --version 2.19.0 --locked
+        run: cargo install lee --version 2.18.0 --locked
       - name: Lean
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
